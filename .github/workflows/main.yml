@@ -1,4 +1,4 @@
-# 仅编译 instantnoodlep（一加8Pro）：去掉 Wine，只装 EDK2 必需依赖
+# instantnoodlep 编译 v3：拉子模块 + 补 lld + 只保留日志尾部
 name: msm-Build
 
 on:
@@ -17,12 +17,14 @@ jobs:
       max-parallel: 8
       matrix:
         device:
-          # sm8250
           - instantnoodlep
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (with submodules)
         uses: actions/checkout@v3
+        with:
+          submodules: recursive
+          fetch-depth: 0
 
       - name: Install required packages
         run: |
@@ -31,27 +33,38 @@ jobs:
             build-essential uuid-dev iasl git nasm \
             gcc-aarch64-linux-gnu abootimg \
             python3 python3-pil python3-git python-is-python3 \
-            gettext p7zip-full device-tree-compiler clang llvm
+            gettext p7zip-full device-tree-compiler clang llvm lld
 
       - name: Toolchain check
         run: |
           which aarch64-linux-gnu-gcc && aarch64-linux-gnu-gcc --version | head -1
-          which iasl && iasl -v 2>&1 | head -2
+          which iasl && iasl -v 2>&1 | head -3
           which nasm && nasm -v
+          which clang && clang --version | head -1
+          which lld || which ld.lld || echo "lld 未见"
           python3 --version
 
-      - name: Build an image for ${{ matrix.device }}
+      - name: Submodule status
         run: |
+          git submodule status | head -30
+          echo "--- device config ---"
+          cat configs/devices/instantnoodlep.conf
+
+      - name: Build (last 80 lines only)
+        run: |
+          set -o pipefail
           chmod +x ./build.sh
-          ./build.sh --device ${{ matrix.device }}
+          ./build.sh --device instantnoodlep 2>&1 | tail -80
 
       - name: List output
+        if: always()
         run: |
-          ls -la ./*.img || echo "no .img produced"
+          ls -la ./*.img 2>/dev/null || echo "no .img produced"
 
       - name: Upload a Build Artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.device }}
+          name: instantnoodlep
           path: ./*.img
           if-no-files-found: warn
