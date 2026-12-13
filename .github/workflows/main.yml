@@ -1,4 +1,4 @@
-# 仅编译 instantnoodlep（一加8Pro），支持手动触发
+# 仅编译 instantnoodlep（一加8Pro）：去掉 Wine，只装 EDK2 必需依赖
 name: msm-Build
 
 on:
@@ -26,22 +26,32 @@ jobs:
 
       - name: Install required packages
         run: |
-          sudo dpkg --add-architecture i386
-          sudo install -d -m 0755 /etc/apt/keyrings
-          sudo wget -O /etc/apt/keyrings/winehq-archive.key \
-            https://dl.winehq.org/wine-builds/winehq.key
-          sudo chmod 644 /etc/apt/keyrings/winehq-archive.key
-          sudo wget -O /etc/apt/sources.list.d/winehq-noble.sources \
-            https://dl.winehq.org/wine-builds/ubuntu/dists/noble/winehq-noble.sources
           sudo apt-get update
-          sudo apt-get install --install-recommends winehq-stable libsdl2-2.0-0 libsdl2-dev  build-essential uuid-dev clang llvm iasl nasm gcc-aarch64-linux-gnu abootimg python3-pil python3-git gettext libgcc-s1:i386 libstdc++6:i386  -y
+          sudo apt-get install -y \
+            build-essential uuid-dev iasl git nasm \
+            gcc-aarch64-linux-gnu abootimg \
+            python3 python3-pil python3-git python-is-python3 \
+            gettext p7zip-full device-tree-compiler clang llvm
+
+      - name: Toolchain check
+        run: |
+          which aarch64-linux-gnu-gcc && aarch64-linux-gnu-gcc --version | head -1
+          which iasl && iasl -v 2>&1 | head -2
+          which nasm && nasm -v
+          python3 --version
 
       - name: Build an image for ${{ matrix.device }}
         run: |
+          chmod +x ./build.sh
           ./build.sh --device ${{ matrix.device }}
+
+      - name: List output
+        run: |
+          ls -la ./*.img || echo "no .img produced"
 
       - name: Upload a Build Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.device }}
           path: ./*.img
+          if-no-files-found: warn
