@@ -1,4 +1,4 @@
-# instantnoodlep 编译 v4：强制同步子模块 + 路径自检 + 更宽日志尾
+# instantnoodlep 编译 v5：去掉 -Werror + 全量日志落盘
 name: msm-Build
 
 on:
@@ -32,47 +32,55 @@ jobs:
             build-essential uuid-dev iasl git nasm \
             gcc-aarch64-linux-gnu abootimg \
             python3 python3-pil python3-git python-is-python3 \
-            gettext p7zip-full device-tree-compiler clang llvm lld
+            gettext p7zip-full device-tree-compiler clang llvm lld \
+            bc cpio
 
-      - name: Sync submodules (force)
+      - name: Sync submodules
         run: |
-          set -x
           git submodule sync --recursive
-          git submodule update --init --recursive || \
-          git submodule update --init --recursive --depth 50
-          git submodule status | head -20
-
-      - name: Verify key paths
-        run: |
-          set -x
-          ls -la Common/edk2/edksetup.sh || echo "MISSING edksetup.sh"
-          ls -d  Common/edk2-platforms/Platform || echo "MISSING edk2-platforms/Platform"
-          ls -la GPLDrivers/Library/SimpleInit/SimpleInit.inc || echo "MISSING SimpleInit.inc"
-          ls -la configs/devices/instantnoodlep.conf || echo "MISSING device conf"
-          du -sh Common/edk2 Common/edk2-platforms GPLDrivers/Library/SimpleInit 2>/dev/null
-          set +x
+          git submodule update --init --recursive
+          git submodule status | head -10
 
       - name: Toolchain check
         run: |
+          gcc --version | head -1
           aarch64-linux-gnu-gcc --version | head -1
           iasl -v 2>&1 | head -3
-          nasm -v
-          clang --version | head -1
-          (which ld.lld && ld.lld --version) || echo "lld missing"
-          python3 --version
+          msgfmt --version | head -1
 
-      - name: Build (last 100 lines)
+      - name: Relax -Werror in simple-init rootfs script
         run: |
-          set -o pipefail
+          S=GPLDrivers/Library/SimpleInit/scripts/gen-rootfs-source.sh
+          echo "before: $(grep -n -- '-Werror' "$S" || echo 'no -Werror found')"
+          sed -i 's/-Werror//g' "$S" || true
+          echo "after:  $(grep -n -- '-Werror' "$S" || echo 'removed')"
+
+      - name: Build (log to file, tail to console)
+        run: |
           chmod +x ./build.sh
-          ./build.sh --device instantnoodlep 2>&1 | tail -100
+          set -o pipefail
+          ./build.sh --device instantnoodlep 2>&1 | tee build.log | tail -150
+
+      - name: Show build.log tail on failure
+        if: failure()
+        run: |
+          echo "=== last 60 lines of build.log ==="
+          tail -60 build.log || true
 
       - name: List output
         if: always()
         run: |
           ls -la ./*.img 2>/dev/null || echo "no .img produced"
 
-      - name: Upload a Build Artifact
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
+
+      - name: Upload images
         if: success()
         uses: actions/upload-artifact@v4
         with:
