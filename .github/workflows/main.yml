@@ -1,4 +1,3 @@
-# instantnoodlep 编译 v6：BaseTools 用 gcc-12（规避 C23 空参数列表语义）
 name: msm-Build
 
 on:
@@ -12,7 +11,6 @@ jobs:
   build:
     name: Image Build
     runs-on: ubuntu-latest
-
     strategy:
       max-parallel: 8
       matrix:
@@ -25,61 +23,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install required packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential uuid-dev iasl git nasm \
-            gcc-aarch64-linux-gnu abootimg \
-            python3 python3-pil python3-git python-is-python3 \
-            gettext p7zip-full device-tree-compiler clang llvm lld \
-            bc cpio gcc-12 g++-12
-
-      - name: Sync submodules
-        run: |
-          git submodule sync --recursive
-          git submodule update --init --recursive
-          git submodule status | head -10
-
-      - name: Use GCC 12 as host compiler (BaseTools)
-        run: |
-          sudo ln -sf /usr/bin/gcc-12  /usr/local/bin/gcc
-          sudo ln -sf /usr/bin/g++-12  /usr/local/bin/g++
-          sudo ln -sf /usr/bin/gcc-12  /usr/local/bin/cc
-          echo "--- version check ---"
-          gcc --version | head -1
-          cc  --version | head -1
-          which gcc
-
-      - name: Toolchain check
-        run: |
-          aarch64-linux-gnu-gcc --version | head -1
-          iasl -v 2>&1 | head -3
-          nasm -v
-          clang --version | head -1
-
-      - name: Relax -Werror in simple-init rootfs script
-        run: |
-          S=GPLDrivers/Library/SimpleInit/scripts/gen-rootfs-source.sh
-          sed -i 's/-Werror//g' "$S" || true
-          grep -n -- '-Werror' "$S" || echo "removed"
-
-      - name: Build (log to file, tail to console)
-        run: |
-          chmod +x ./build.sh
-          set -o pipefail
-          ./build.sh --device instantnoodlep 2>&1 | tee build.log | tail -150
-
-      - name: Show build.log tail on failure
-        if: failure()
-        run: |
-          echo "=== last 80 lines ==="
-          tail -80 build.log || true
-
-      - name: List output
-        if: always()
-        run: |
-          ls -la ./*.img 2>/dev/null || echo "no .img produced"
+      - name: Build (logic in ci/build_ci.sh)
+        run: bash ci/build_ci.sh ${{ matrix.device }}
 
       - name: Upload build log
         if: always()
@@ -93,6 +38,6 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: instantnoodlep
+          name: ${{ matrix.device }}
           path: ./*.img
           if-no-files-found: warn
