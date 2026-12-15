@@ -1,0 +1,393 @@
+# =============================================================================
+# patches/0002-dump-enhance.patch
+#
+# 目的：在 BDS 入口把"已加载模块 + ImageBase/ImageSize"打到屏上，
+#       让一张崩溃照片同时带 BASE 与 ELR，离线就能把 ELR 反查成函数。
+#
+# meta
+#   upstream_url    : https://github.com/mant0u2003/edk2-msm
+#   upstream_commit : b06af08790daff0cd76ccadc46946511127ece81
+#   generated_by    : ci/gen_patches.py（同上，可 --check 校验）
+#   依赖            : 与 0001 **无依赖**（可单独应用/单独回滚），只借用它的 Include 目录
+#                     与 PCD；若只想拿模块表，可只应用本补丁（Include 路径仍需 0001 的
+#                     QcomPkg.dec [Includes] 改动，见下方注意事项）
+#
+# 适用文件（新增 1 个 / 修改 1 个）
+#   + Platform/Oneplus/sm8250/Include/Op8pDiag.h
+#   ~ Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
+#       PlatformBootManagerAfterConsole 入口 dump 一次（最值钱的一屏）
+#       PlatformBootManagerWaitCallback 每次超时回调再 dump 一次
+#
+# 注意事项
+#   - PlatformBootManagerLib.inf 必须已声明 `gEfiLoadedImageProtocolGuid`
+#     与 `UefiBootServicesTableLib`（上游 b06af087 已经都有，无需改动）
+#   - `#include <Op8pDiag.h>` 的搜索路径来自 QcomPkg.dec [Includes]，该行由 0001 引入；
+#     只应用 0002 时，必须手工把 Platform/Oneplus/sm8250/Include 加进任一带 Include 的 DEC。
+#
+# 失效时怎么排查
+#   1) PlatformBm.c rejected → 上游改过 BDS 入口；把两处 dump 调用插到新的入口即可
+#   2) 编不过 "gEfiLoadedImageProtocolGuid undeclared" → INF 的 [Protocols] 少了这一项
+#   3) 编不过 "gST undeclared" → INF 的 [LibraryClasses] 少了 UefiBootServicesTableLib
+# =============================================================================
+
+diff --git a/Platform/Oneplus/sm8250/Include/Op8pDiag.h b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
+new file mode 100644
+index 0000000..02778ee
+--- /dev/null
++++ b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
+@@ -0,0 +1,318 @@
++/** @file
++  OP8P 模块表 dump（一加 8 Pro bring-up 诊断，patches/0002-dump-enhance.patch）。
++
++  解决什么问题
++  ------------
++  崩溃屏上只有 FAR / ELR / SP / ESR（由上游 ArmExceptionLib 打印，已由真机照片证实），
++  **没有 ImageBase**。没有 BASE 就无法把 `ELR = 0xC1A63EC4` 变成
++  `模块内偏移 → 函数名+行号`（scripts/symbolize.py 需要 BASE 才能算偏移）。
++  本文件在 BDS 入口把"当前已加载模块 + ImageBase / ImageSize"打到屏上，
++  让一张照片同时带上 BASE 与 ELR，离线即可反查。
++
++  输出格式（每条一行，便于人工抄写 / 拍照；`#` 后是序号）
++  ------------------------------------------------------
++    [OP8P:MOD] === bds-after-console ===
++    [OP8P:MOD] #01 base=00000000C1A00000 size=00000000001F0000
++    [OP8P:MOD] #02 base=00000000C2B00000 size=00000000000A0000
++  最多 OP8P_DIAG_MAX_MODULES 条（80x25 屏装得下；再多就挤掉 boot logo 的有效信息）。
++
++  为什么不用 PrintLib / DEBUG()
++  ----------------------------
++  - RELEASE 构建定义 MDEPKG_NDEBUG，`DEBUG()` 被整体编译掉 —— 诊断打印必须绕开它；
++  - 只用 gST->ConOut->OutputString，因此不新增任何 LibraryClass 依赖。
++  包含方需要：INF 已声明 `UefiBootServicesTableLib` 与 `gEfiLoadedImageProtocolGuid`。
++
++  待核对（**尚未接线**，不要当成已生效）
++  --------------------------------------
++  FAR/ELR/SP/ESR 的**原始值打印**属于异常路径，代码在 git submodule `Common/edk2`
++  （branch 5801910013757bd626f67ed77eea6c16a176eebf）的
++  `ArmPkg/Library/DefaultExceptionHandlerLib/AArch64/`。本轮未拉取子模块，
++  因此本文件只提供 `Op8pDiagDumpRegs()` 的实现并**用编译开关关着**
++  （`OP8P_DIAG_WANT_REGS`），接线需要第三个补丁（patches/0003，待子模块就位）。
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#ifndef OP8P_DIAG_H_
++#define OP8P_DIAG_H_
++
++#include <Uefi.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Protocol/LoadedImage.h>
++
++///
++/// 最多打印多少条模块（屏幕行数有限）
++///
++#define OP8P_DIAG_MAX_MODULES  12
++
++///
++/// 单行 ASCII 缓冲
++///
++#define OP8P_DIAG_LINE_SIZE  80
++
++/**
++  把字面量追加到 Out（不写结尾 NUL）。
++
++  @param[in]     Text      以 NUL 结尾的 ASCII。
++  @param[out]    Out       目标缓冲。
++  @param[in]     Capacity  Out 的容量（字节，含结尾 NUL 位）。
++  @param[in,out] Offset    当前写入位置。
++  @return 新的写入位置。
++**/
++STATIC UINTN
++Op8pDiagAppendText (
++  IN CONST CHAR8  *Text,
++  OUT CHAR8       *Out,
++  IN UINTN        Capacity,
++  IN UINTN        Offset
++  )
++{
++  UINTN  Index;
++
++  Index = 0;
++  while ((Text[Index] != '\0') && (Offset + 1 < Capacity)) {
++    Out[Offset++] = Text[Index++];
++  }
++  return Offset;
++}
++
++/**
++  以十六进制追加 Value 的低 Digits 位（大写，补前导 0）。
++
++  @param[in]     Value     待转换值。
++  @param[in]     Digits    输出位数。
++  @param[out]    Out       目标缓冲。
++  @param[in]     Capacity  Out 的容量。
++  @param[in,out] Offset    当前写入位置。
++  @return 新的写入位置（空间不足时原样返回）。
++**/
++STATIC UINTN
++Op8pDiagAppendHex (
++  IN UINT64   Value,
++  IN UINTN    Digits,
++  OUT CHAR8   *Out,
++  IN UINTN    Capacity,
++  IN UINTN    Offset
++  )
++{
++  CONST CHAR8  Table[] = "0123456789ABCDEF";
++  UINTN        Index;
++
++  if (Offset + Digits + 1 > Capacity) {
++    return Offset;
++  }
++  for (Index = 0; Index < Digits; Index++) {
++    Out[Offset + Digits - 1 - Index] = Table[(UINTN)(Value & 0xFU)];
++    Value                            = Value >> 4;
++  }
++  return Offset + Digits;
++}
++
++/**
++  以十进制追加 Value 的低 TwoDigits 位（补前导 0）。
++
++  @param[in]     Value     待转换值。
++  @param[in]     Digits    输出位数（1..2）。
++  @param[out]    Out       目标缓冲。
++  @param[in]     Capacity  Out 的容量。
++  @param[in,out] Offset    当前写入位置。
++  @return 新的写入位置。
++**/
++STATIC UINTN
++Op8pDiagAppendDec (
++  IN UINTN    Value,
++  IN UINTN    Digits,
++  OUT CHAR8   *Out,
++  IN UINTN    Capacity,
++  IN UINTN    Offset
++  )
++{
++  CONST CHAR8  Table[] = "0123456789";
++  UINTN        Index;
++
++  if (Offset + Digits + 1 > Capacity) {
++    return Offset;
++  }
++  for (Index = 0; Index < Digits; Index++) {
++    Out[Offset + Digits - 1 - Index] = Table[Value % 10];
++    Value                            = Value / 10;
++  }
++  return Offset + Digits;
++}
++
++/**
++  把 ASCII 写屏（'\n' 展开为 CRLF）；控制台未建立时静默返回。
++
++  @param[in] Text  以 NUL 结尾的 ASCII。
++**/
++STATIC VOID
++Op8pDiagWriteAscii (
++  IN CONST CHAR8  *Text
++  )
++{
++  CHAR16  Line[OP8P_DIAG_LINE_SIZE + 16];
++  UINTN   Index;
++  UINTN   Out;
++  UINTN   Capacity;
++
++  if ((gST == NULL) || (gST->ConOut == NULL) || (gST->ConOut->OutputString == NULL)) {
++    return;
++  }
++
++  Capacity = sizeof (Line) / sizeof (Line[0]);
++  Index    = 0;
++  Out      = 0;
++  while ((Text[Index] != '\0') && (Out + 2 < Capacity)) {
++    if (Text[Index] == '\n') {
++      Line[Out++] = L'\r';
++      Line[Out++] = L'\n';
++      Index++;
++      continue;
++    }
++    Line[Out++] = (CHAR16)Text[Index++];
++  }
++  Line[Out] = L'\0';
++  gST->ConOut->OutputString (gST->ConOut, Line);
++}
++
++/**
++  打印一条 `[OP8P:MOD] #nn base=... size=...` 行。
++
++  @param[in] Index  序号（1 起）。
++  @param[in] Base   模块 ImageBase。
++  @param[in] Size   模块 ImageSize。
++**/
++STATIC VOID
++Op8pDiagEmitModule (
++  IN UINTN   Index,
++  IN UINT64  Base,
++  IN UINT64  Size
++  )
++{
++  CHAR8  Line[OP8P_DIAG_LINE_SIZE];
++  UINTN  Out;
++
++  Out  = Op8pDiagAppendText ("[OP8P:MOD] #", Line, sizeof (Line), 0);
++  Out  = Op8pDiagAppendDec (Index, 2, Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendText (" base=0x", Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendHex (Base, 16, Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendText (" size=0x", Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendHex (Size, 16, Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendText ("\n", Line, sizeof (Line), Out);
++  Line[Out] = '\0';
++
++  Op8pDiagWriteAscii (Line);
++}
++
++/**
++  枚举所有 LoadedImage，打印 ImageBase / ImageSize（最多 OP8P_DIAG_MAX_MODULES 条）。
++
++  这是"把 ELR 变成函数名"的唯一运行时输入：symbolize.py 需要 (BASE, SIZE, 模块内偏移)。
++
++  @param[in] Tag  抬头标记（例如 "bds-after-console"），用于对照是哪一次 dump。
++**/
++STATIC VOID
++Op8pDiagDumpLoadedImages (
++  IN CONST CHAR8  *Tag
++  )
++{
++  EFI_STATUS                 Status;
++  EFI_HANDLE                 *Handles;
++  UINTN                      HandleCount;
++  UINTN                      Index;
++  UINTN                      Shown;
++  EFI_LOADED_IMAGE_PROTOCOL  *LoadedImage;
++  CHAR8                      Header[OP8P_DIAG_LINE_SIZE];
++  UINTN                      Out;
++
++  if ((gBS == NULL) || (gBS->LocateHandleBuffer == NULL) ||
++      (gBS->HandleProtocol == NULL) || (gBS->FreePool == NULL)) {
++    return;
++  }
++
++  Out       = Op8pDiagAppendText ("[OP8P:MOD] === ", Header, sizeof (Header), 0);
++  Out       = Op8pDiagAppendText ((Tag == NULL) ? "?" : Tag, Header, sizeof (Header), Out);
++  Out       = Op8pDiagAppendText (" ===\n", Header, sizeof (Header), Out);
++  Header[Out] = '\0';
++  Op8pDiagWriteAscii (Header);
++
++  Handles     = NULL;
++  HandleCount = 0;
++  Status      = gBS->LocateHandleBuffer (
++                       ByProtocol,
++                       &gEfiLoadedImageProtocolGuid,
++                       NULL,
++                       &HandleCount,
++                       &Handles
++                       );
++  if (EFI_ERROR (Status) || (Handles == NULL)) {
++    Op8pDiagWriteAscii ("[OP8P:MOD] (no handle buffer)\n");
++    return;
++  }
++
++  Shown = 0;
++  for (Index = 0; (Index < HandleCount) && (Shown < OP8P_DIAG_MAX_MODULES); Index++) {
++    LoadedImage = NULL;
++    Status      = gBS->HandleProtocol (
++                         Handles[Index],
++                         &gEfiLoadedImageProtocolGuid,
++                         (VOID **)&LoadedImage
++                         );
++    if (EFI_ERROR (Status) || (LoadedImage == NULL) || (LoadedImage->ImageBase == NULL)) {
++      continue;
++    }
++    Op8pDiagEmitModule (
++      Shown + 1,
++      (UINT64)(UINTN)LoadedImage->ImageBase,
++      (UINT64)LoadedImage->ImageSize
++      );
++    Shown++;
++  }
++
++  if (Shown == 0) {
++    Op8pDiagWriteAscii ("[OP8P:MOD] (no loaded image)\n");
++  }
++
++  gBS->FreePool (Handles);
++}
++
++#if defined (OP8P_DIAG_WANT_REGS)
++/**
++  打印 FAR / ELR / SP / ESR 原始值（**默认不编译**：接线见文件头"待核对"）。
++
++  @param[in] Tag  抬头标记。
++  @param[in] Far  FAR_EL1 原始值。
++  @param[in] Elr  ELR_EL1 原始值。
++  @param[in] Sp   SP_EL0  原始值。
++  @param[in] Esr  ESR_EL1 原始值。
++**/
++STATIC VOID
++Op8pDiagDumpRegs (
++  IN CONST CHAR8  *Tag,
++  IN UINT64       Far,
++  IN UINT64       Elr,
++  IN UINT64       Sp,
++  IN UINT32       Esr
++  )
++{
++  CHAR8  Line[OP8P_DIAG_LINE_SIZE];
++  UINTN  Out;
++
++  Out  = Op8pDiagAppendText ("[OP8P:EXC] ", Line, sizeof (Line), 0);
++  Out  = Op8pDiagAppendText ((Tag == NULL) ? "?" : Tag, Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendText (" FAR=0x", Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendHex (Far, 16, Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendText (" ELR=0x", Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendHex (Elr, 16, Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendText (" SP=0x", Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendHex (Sp, 16, Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendText (" ESR=0x", Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendHex ((UINT64)Esr, 8, Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendText ("\n", Line, sizeof (Line), Out);
++  Line[Out] = '\0';
++
++  Op8pDiagWriteAscii (Line);
++}
++#endif /* OP8P_DIAG_WANT_REGS */
++
++#endif /* OP8P_DIAG_H_ */
+diff --git a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
+index 8f3cb32..0e20892 100644
+--- a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
++++ b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
+@@ -29,6 +29,10 @@
+ #include <Protocol/EsrtManagement.h>
+ #include <Protocol/GraphicsOutput.h>
+ #include <Protocol/LoadedImage.h>
++
++// OP8P 诊断（patches/0002）：BDS 入口把已加载模块的 ImageBase/ImageSize 打到屏上，
++// 让崩溃照片同时带上 BASE 与 ELR，离线即可用 scripts/symbolize.py 反查函数。
++#include <Op8pDiag.h>
+ #include <Protocol/PciIo.h>
+ #include <Protocol/PciRootBridgeIo.h>
+ #include <Protocol/PlatformBootManager.h>
+@@ -615,6 +619,10 @@ VOID HandleCapsules(VOID)
+ VOID EFIAPI PlatformBootManagerAfterConsole(VOID)
+ {
+   EFI_STATUS                    Status;
++
++  // 0008：控制台已就绪，先把模块表打出来（这一屏是最有价值的照片）
++  Op8pDiagDumpLoadedImages ("bds-after-console");
++
+   EFI_GRAPHICS_OUTPUT_PROTOCOL *GraphicsOutput;
+   UINTN                         FirmwareVerLength;
+   UINTN                         PosX;
+@@ -741,4 +749,9 @@ VOID EFIAPI PlatformBootManagerWaitCallback(UINT16 TimeoutRemain)
+ 
+   If this function returns, BDS attempts to enter an infinite loop.
+ **/
+-VOID EFIAPI PlatformBootManagerUnableToBoot(VOID) { return; }
++VOID EFIAPI PlatformBootManagerUnableToBoot(VOID) {
++  // 0008 第二次 dump："什么都启动不了"这一屏是用户最常拍到的一幕，
++  // 此时重新打一遍模块表，保证照片里有 BASE。
++  Op8pDiagDumpLoadedImages ("unable-to-boot");
++  return;
++}
