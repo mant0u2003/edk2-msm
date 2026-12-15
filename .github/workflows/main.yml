@@ -1,43 +1,215 @@
-name: msm-Build
+name: woa-op8p build (diag overlay)
+
+# 目标：任何人 fork 后点一次就能出包（PRD §8.3）。
+# 四个已解决障碍的修法在本文件与 ci/build_ci.sh 中固化，不得回退：
+#   ① 无 WineHQ 步骤（Ubuntu 24.04 上 WineHQ 源不可用；平台已 USE_IASL=true）
+#   ② checkout 必须 submodules: recursive（否则找不到 edk2/edk2-platforms/SimpleInit）
+#   ③ 移除 simple-init gen-rootfs-source.sh 的 -Werror
+#   ④ BaseTools 用 gcc-12 编译（C23 空参数列表语义）
 
 on:
   workflow_dispatch:
+    inputs:
+      device:
+        description: "设备代号（默认 instantnoodlep）"
+        required: false
+        default: "instantnoodlep"
+        type: string
+      profile:
+        description: "裁剪 profile（L0 = 现状全量，无裁剪）"
+        required: false
+        default: "L0"
+        type: choice
+        options:
+          - L0
+          - L1
+          - L2
+          - L3
+          - L4
+          - diag
+      mode:
+        description: "构建模式（DEBUG 会膨胀，必须搭配裁剪 profile）"
+        required: false
+        default: "RELEASE"
+        type: choice
+        options:
+          - RELEASE
+          - DEBUG
+      upload_symbols:
+        description: "上传符号包（dll/map/FV/Guid.xref；体积待测 ARCHITECTURE U3，默认 false）"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
   push:
-    branches: [master]
+    branches: [main, master]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   pull_request:
-    branches: [master]
+    branches: [main, master]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.profile || 'L0' }}
+  cancel-in-progress: true
+
+env:
+  DEVICE: ${{ inputs.device || 'instantnoodlep' }}
+  PROFILE: ${{ inputs.profile || 'L0' }}
+  MODE: ${{ inputs.mode || 'RELEASE' }}
+  # 符号包默认**不上传**：ARCHITECTURE U3 写的是"体积待测"，在拿到一次实测体积
+  # 之前不往 artifact 里塞几十 MB（也避免 fork 者的配额被悄悄吃掉）。
+  # 需要时用 workflow_dispatch 的 upload_symbols=true 显式打开。
+  UPLOAD_SYMBOLS: ${{ inputs.upload_symbols || 'false' }}
+  # 上游 edk2-msm 树的位置：默认仓库根（线上已验证形态），也可指向 vendor/edk2-msm
+  EDK2_MSM_DIR: ${{ github.workspace }}
 
 jobs:
   build:
-    name: Image Build
-    runs-on: ubuntu-latest
-    strategy:
-      max-parallel: 8
-      matrix:
-        device:
-          - instantnoodlep
+    name: build-${{ inputs.device || 'instantnoodlep' }}-${{ inputs.profile || 'L0' }}-${{ inputs.mode || 'RELEASE' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v3
+      - name: Checkout（fetch-depth 0 + 递归子模块：障碍②）
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          submodules: recursive
 
-      - name: Build (logic in ci/build_ci.sh)
-        run: bash ci/build_ci.sh ${{ matrix.device }}
+      - name: 环境自检（磁盘 / 工具链 / 上游树）
+        run: |
+          set -euo pipefail
+          df -h /
+          echo "DEVICE=$DEVICE PROFILE=$PROFILE MODE=$MODE"
+          echo "EDK2_MSM_DIR=$EDK2_MSM_DIR"
+          ls -la "$EDK2_MSM_DIR" | head -30
 
-      - name: Upload build log
+      - name: 前置检查：仓库根必须就是 edk2-msm fork 根（叠加层模型）
+        run: |
+          set -euo pipefail
+          # 本仓库是"叠加到 edk2-msm fork 根目录"的叠加层（见 README §0）。
+          # 根目录没有上游 build.sh，就说明放错了位置，立刻失败，别浪费 90 分钟 runner。
+          if [ ! -f "$EDK2_MSM_DIR/build.sh" ]; then
+            echo "::error::仓库根没有上游 build.sh。本仓库是叠加层：请把本仓库内容放在 edk2-msm fork 的根目录（与上游 build.sh、Platform/ 同级），而不是放进子目录。"
+            ls -la "$EDK2_MSM_DIR" || true
+            exit 1
+          fi
+          if [ ! -d "$EDK2_MSM_DIR/Platform" ]; then
+            echo "::error::仓库根没有 Platform/ 目录，edk2-msm 树不完整（检查 checkout 的 submodules: recursive 与分支）"
+            exit 1
+          fi
+          echo "[ok] 检测到上游 build.sh 与 Platform/，叠加层位置正确"
+
+
+      - name: 应用诊断补丁（仅 diag / L1）
+        if: ${{ inputs.profile == 'diag' || inputs.profile == 'L1' }}
+        run: |
+          set -euo pipefail
+          bash ci/apply_patches.sh --repo "$EDK2_MSM_DIR" --profile "$PROFILE"
+
+      - name: 补丁落点自检（仅 diag / L1）
+        if: ${{ inputs.profile == 'diag' || inputs.profile == 'L1' }}
+        run: |
+          set -euo pipefail
+          COUNT="$(grep -rn 'OP8P_STAGE_MARK' "$EDK2_MSM_DIR/Platform" "$EDK2_MSM_DIR/Silicon" \
+                   "$EDK2_MSM_DIR/GPLDrivers" | wc -l | tr -d ' ')"
+          echo "阶段标记数 = $COUNT"
+          if [ "$COUNT" -lt 6 ]; then
+            echo "::error::阶段标记只有 $COUNT 个（要求 >= 6）：补丁可能没打上"
+            exit 1
+          fi
+
+      - name: 只打印构建命令（dry-run，便于日志对照）
+        run: |
+          set -euo pipefail
+          bash scripts/build.sh --device "$DEVICE" --profile "$PROFILE" --mode "$MODE" --no-push
+
+      - name: 构建（逻辑在 ci/build_ci.sh）
+        run: bash ci/build_ci.sh --device "$DEVICE" --profile "$PROFILE" --mode "$MODE"
+
+      - name: 打印 FV 余量（尺寸纪律，ARCHITECTURE F5）
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f build.log ]; then
+            echo "=== FV 余量（从 build.log 提取）==="
+            grep -E '^\[FV\]' build.log || echo "::warning::build.log 中没有 [FV] 行（构建可能未成功）"
+            echo "=== EDK2 原始 FV Space Information ==="
+            grep -E 'FVMAIN(_COMPACT)? \[' build.log || true
+          else
+            echo "::warning::没有 build.log"
+          fi
+
+      - name: 上传构建日志（always）
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
+          name: build-log-${{ inputs.device || 'instantnoodlep' }}-${{ inputs.profile || 'L0' }}-${{ inputs.mode || 'RELEASE' }}
           path: build.log
           if-no-files-found: warn
+          retention-days: 30
 
-      - name: Upload images
+      - name: 上传产物 img（成功时）
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.device }}
-          path: ./*.img
+          name: img-${{ inputs.device || 'instantnoodlep' }}-${{ inputs.profile || 'L0' }}-${{ inputs.mode || 'RELEASE' }}
+          path: |
+            *.img
+            artifacts/**/*.img
           if-no-files-found: warn
+          retention-days: 30
+
+      # ---------------------------------------------------------------------
+      # 符号包（T02）：没有 map/dll，"地址 → 函数"永远做不到（ARCHITECTURE F6/G2）
+      # 默认关闭 = 尊重"符号包体积待测"（U3）。打开方式：
+      #   workflow_dispatch 时把 upload_symbols 选成 true
+      # 脚本本身总会打印压缩前/后体积，>100 MB 只告警不失败。
+      # ---------------------------------------------------------------------
+      - name: 打符号包（upload_symbols=true 时）
+        if: success() && inputs.upload_symbols == 'true'
+        run: |
+          set -euo pipefail
+          # PRE-T03 没有变体矩阵，构建身份就是 profile+mode，这里把 profile 当 variant 传，
+          # 让 symbols 包名与 img 包名（img-<device>-<profile>-<mode>）对得上。
+          bash ci/upload_symbols.sh \
+            --build-dir Build \
+            --log build.log \
+            --out "symbols-${DEVICE}-${PROFILE}-${MODE}.zip" \
+            --device "$DEVICE" \
+            --variant "${PROFILE}" \
+            --mode "$MODE"
+
+      - name: 上传符号包（upload_symbols=true 时）
+        if: success() && inputs.upload_symbols == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbols-${{ inputs.device || 'instantnoodlep' }}-${{ inputs.profile || 'L0' }}-${{ inputs.mode || 'RELEASE' }}
+          path: symbols-*.zip
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: 符号包体积说明（未开启时也要说清楚去哪开）
+        if: always() && inputs.upload_symbols != 'true'
+        run: |
+          echo "符号包未上传：UPLOAD_SYMBOLS=$UPLOAD_SYMBOLS"
+          echo "需要符号时：workflow_dispatch → upload_symbols=true（体积待测，见 ARCHITECTURE U3）"
+
+      - name: 产物清单（大小 + sha256，可回填 artifacts/INDEX.md）
+        if: always()
+        run: |
+          set -euo pipefail
+          echo "=== 产物清单 ==="
+          for f in *.img artifacts/**/*.img; do
+            [ -f "$f" ] || continue
+            printf '%s  %s  %s\n' "$(wc -c <"$f" | tr -d ' ')" "$(sha256sum "$f" | cut -d' ' -f1)" "$f"
+          done
