@@ -1,0 +1,608 @@
+# =============================================================================
+# patches/0001-stage-markers.patch
+#
+# 目的：把"走到哪一步"变成屏上可见的稳定编号，并提供一个可选的停机门。
+#
+# meta
+#   upstream_url    : https://github.com/mant0u2003/edk2-msm
+#                     （上游等价物：https://github.com/edk2-porting/edk2-msm）
+#   upstream_commit : b06af08790daff0cd76ccadc46946511127ece81
+#   generated_by    : ci/gen_patches.py（精确锚点插入 → git diff）
+#                     校验：python ci/gen_patches.py --check
+#
+# 适用文件（新增 1 个 / 修改 15 个）
+#   + Platform/Oneplus/sm8250/Include/Op8pStage.h
+#   ~ Platform/Oneplus/sm8250/instantnoodlep.dsc                     （PCD 默认值 0）
+#   ~ Silicon/Qualcomm/QcomPkg/QcomPkg.dec                           （Includes + PCD 声明 0x00000a7f0）
+#   ~ Silicon/Qualcomm/QcomPkg/PrePi/Pi.c                            （001）
+#   ~ Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformUtils.c（002）
+#   ~ Platform/Oneplus/sm8250/Library/instantnoodlep/PlatformMemoryMapLib/PlatformMemoryMapLib.c（003）
+#   ~ Silicon/Qualcomm/QcomPkg/Library/DxeAslUpdateLib/DxeAslUpdateLib.c（004）
+#   ~ Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.c      （005）
+#   ~ GPLDrivers/Drivers/BootSlotDxe/BootSlotDxe.c / .inf             （006）
+#   ~ Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c（007）
+#   ~ 上述 7 个模块 INF 的 [FixedPcd] 段（声明 PcdOp8pHaltStage）
+#
+# 失效时怎么排查（git apply --check 报 rejected / context does not match）
+#   1) 先确认上游 commit 与 meta 一致：git -C <.upstream/edk2-msm> rev-parse HEAD
+#   2) 只报某一个文件 rejected → 该文件在上游被改过；按 Op8pStage.h 编号表在新位置重插一行
+#      OP8P_STAGE_MARK (<编号>, "<短名>");  即可，不需要重写整个补丁
+#   3) 报 "[FixedPcd]" 相关 → 上游 INF 结构变了，手工在 [FixedPcd] 段下加一行
+#      gQcomTokenSpaceGuid.PcdOp8pHaltStage
+#   4) 报 Op8pStage.h 已存在 → 该 commit 已经带补丁；用 --reverse --check 判定后跳过
+#
+# 不做的事（诚实边界）
+#   - 不接管异常处理路径（在 git submodule Common/edk2，本轮未拉取）
+#   - SimpleInit 启动点（同为 submodule GPLDrivers/Library/SimpleInit）未落点，编号 009 保留
+# =============================================================================
+
+diff --git a/GPLDrivers/Drivers/BootSlotDxe/BootSlotDxe.c b/GPLDrivers/Drivers/BootSlotDxe/BootSlotDxe.c
+index b221029..d622fb3 100644
+--- a/GPLDrivers/Drivers/BootSlotDxe/BootSlotDxe.c
++++ b/GPLDrivers/Drivers/BootSlotDxe/BootSlotDxe.c
+@@ -20,10 +20,16 @@
+ #include <Library/UefiLib.h>
+ #include <Uefi.h>
+ 
++// OP8P 诊断：DXE 阶段；INF 由 patches/0001 补上 UefiBootServicesTableLib。
++#define OP8P_STAGE_DXE_CONOUT 1
++#include <Op8pStage.h>
++
+ EFI_STATUS
+ EFIAPI
+ BootSlotMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+ {
++  OP8P_STAGE_MARK (OP8P_STAGE_BOOTSLOT_DRIVER, "bootslot driver");
++
+   MemCardType Type = CheckRootDeviceType();
+   if (Type == UNKNOWN) {
+     DEBUG((EFI_D_ERROR, "Device storage is not supported \n"));
+diff --git a/GPLDrivers/Drivers/BootSlotDxe/BootSlotDxe.inf b/GPLDrivers/Drivers/BootSlotDxe/BootSlotDxe.inf
+index 2de2263..e429f61 100644
+--- a/GPLDrivers/Drivers/BootSlotDxe/BootSlotDxe.inf
++++ b/GPLDrivers/Drivers/BootSlotDxe/BootSlotDxe.inf
+@@ -29,6 +29,7 @@
+   UefiLib
+   UefiDriverEntryPoint
+   BootSlotLib
++  UefiBootServicesTableLib
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
+@@ -37,4 +38,7 @@
+   Silicon/Qualcomm/QcomPkg/QcomPkg.dec
+ 
+ [Depex]
+-  TRUE
+\ No newline at end of file
++  TRUE
++
++[FixedPcd]
++  gQcomTokenSpaceGuid.PcdOp8pHaltStage
+diff --git a/Platform/Oneplus/sm8250/Include/Op8pStage.h b/Platform/Oneplus/sm8250/Include/Op8pStage.h
+new file mode 100644
+index 0000000..04c554b
+--- /dev/null
++++ b/Platform/Oneplus/sm8250/Include/Op8pStage.h
+@@ -0,0 +1,270 @@
++/** @file
++  OP8P 阶段标记与停机门（一加 8 Pro / instantnoodlep bring-up 诊断）。
++
++  为什么需要它
++  ------------
++  这台机器没有可用的旁路观测通道：没有引出串口（USE_UART=0）、没有 ramoops、
++  fastboot 也拿不到 panic 现场。真机失败在屏上只有两种表现：
++    "停在某处不动（黑屏或停留在上一帧）" 或 "重启"。
++  两种表现都无法定位到"哪一步出了问题"。
++
++  本文件把"走到哪一步"变成**稳定的编号**：
++    - 每个关键路径打印一行 `[OP8P:nnn] <名字>`（DXE 阶段走 gST->ConOut）；
++    - PCD `PcdOp8pHaltStage` 指定"停在第 n 号"，停机时打印 `[OP8P:HALT] stage=n` 后死循环。
++
++  编号表（**不得随意改动**：照片上的数字必须能反查到本表与源码落点）
++  ------------------------------------------------------------------
++    001  SEC/PEI 入口          PrePiMain()
++         Silicon/Qualcomm/QcomPkg/PrePi/Pi.c
++    002  平台早期初始化        PlatformInitialize()
++         Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformUtils.c
++    003  设备内存映射视图      GetPlatformMemoryMap()
++         Platform/Oneplus/sm8250/Library/instantnoodlep/PlatformMemoryMapLib/PlatformMemoryMapLib.c
++    004  ACPI 表注入入口       InitializeAslUpdateLib()
++         Silicon/Qualcomm/QcomPkg/Library/DxeAslUpdateLib/DxeAslUpdateLib.c
++    005  显示驱动入口          SimpleFbDxeInitialize()
++         Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.c
++    006  启动槽位驱动入口      BootSlotMain()
++         GPLDrivers/Drivers/BootSlotDxe/BootSlotDxe.c
++    007  BDS 入口（控制权交 UI）PlatformBootManagerBeforeConsole()
++         Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
++    008  模块表 dump          patches/0002（Op8pDiag.h，BDS AfterConsole）
++    009  SimpleInit 启动      **待核对**：SimpleInit 位于 git submodule
++         `GPLDrivers/Library/SimpleInit`（本轮未拉取），因此没有落点。
++         替代证据：SimpleInit 自己的 rootfs 日志 / GUI 首帧是否出现。
++
++  能见度（**必读**：别把"屏上没字"误判成"没跑到"）
++  --------------------------------------------------
++  - 001~002 在 SEC/PEI：此时既无 ConOut 也无帧缓冲，RELEASE 构建下**屏上没有任何输出**。
++    它们的价值是"停机门"：停得住 = 卡在哪个编号（判读表见 docs/DEBUG.md）。
++  - 003~007 在 DXE：ConOut 由 ConSplitter/GraphicsConsole 建立后才有字；
++    003/004 可能早于 ConOut 建立，同样可能"只有停机效果、没有文字"。
++  - 所以：**打印**与**停机门**是两条互相独立的证据链，不要用一个去否定另一个。
++  - DEBUG 构建下 001~002 会额外走 DEBUG() 输出（UART 未启用时仍然是黑洞，不发散）。
++
++  依赖
++  ----
++  只用 BaseLib（CpuDeadLoop）+ PcdLib（FixedPcdGet32）+ Uefi.h；
++  打印侧额外用 gST->ConOut（仅当包含方定义了 OP8P_STAGE_DXE_CONOUT）。
++  不引入 PrintLib / UefiLib，避免为了打一行字去改 LibraryClasses。
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#ifndef OP8P_STAGE_H_
++#define OP8P_STAGE_H_
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/DebugLib.h>
++#include <Library/PcdLib.h>
++
++///
++/// 阶段编号（必须与文件头的表、docs/DEBUG.md 的表逐字一致）
++///
++#define OP8P_STAGE_SEC_PREPI_ENTRY   1
++#define OP8P_STAGE_PLATFORM_INIT     2
++#define OP8P_STAGE_DEVICE_MEMMAP     3
++#define OP8P_STAGE_ACPI_INJECT       4
++#define OP8P_STAGE_DISPLAY_DRIVER    5
++#define OP8P_STAGE_BOOTSLOT_DRIVER   6
++#define OP8P_STAGE_BDS_ENTRY         7
++#define OP8P_STAGE_MODULE_MAP_DUMP   8
++#define OP8P_STAGE_SIMPLEINIT_START  9
++#define OP8P_STAGE_MAX               9
++
++///
++/// `PcdOp8pHaltStage == 0` 表示不停机（默认）。
++/// 取值 = 阶段编号即在该阶段**打印之后**停机；> OP8P_STAGE_MAX 视为手误，不停机
++/// （宁可继续跑完拿日志，也不要因为写错一个数字把设备卡在不存在的一步上）。
++///
++#if defined (OP8P_STAGE_DXE_CONOUT)
++
++#include <Library/UefiBootServicesTableLib.h>
++
++/**
++  把 Value 的低 Digits 位按 Radix 写进 Buffer（不写结尾 NUL）。
++
++  @param[in]  Value   待转换的值（取低 Digits 位）。
++  @param[in]  Digits  输出位数（不足补前导 0）。
++  @param[in]  Radix   10 或 16。
++  @param[out] Buffer  至少 Digits 字节。
++**/
++STATIC VOID
++Op8pStageFormatUint (
++  IN  UINT64  Value,
++  IN  UINTN   Digits,
++  IN  UINTN   Radix,
++  OUT CHAR8   *Buffer
++  )
++{
++  CONST CHAR8  DigitsTable[] = "0123456789ABCDEF";
++  UINTN        Index;
++
++  for (Index = 0; Index < Digits; Index++) {
++    Buffer[Digits - 1 - Index] = DigitsTable[(UINTN)(Value % Radix)];
++    Value                      = Value / Radix;
++  }
++}
++
++/**
++  把一串 ASCII 写屏（逐字节转 CHAR16，'\n' 展开为 CRLF）。
++
++  控制台尚未建立时静默返回：诊断代码**不允许**改变启动行为，也不允许 ASSERT。
++
++  @param[in] Text  以 NUL 结尾的 ASCII。
++**/
++STATIC VOID
++Op8pStageWriteAscii (
++  IN CONST CHAR8  *Text
++  )
++{
++  CHAR16  Line[104];
++  UINTN   Index;
++  UINTN   Out;
++  UINTN   Capacity;
++
++  if ((gST == NULL) || (gST->ConOut == NULL) || (gST->ConOut->OutputString == NULL)) {
++    return;
++  }
++
++  Capacity = sizeof (Line) / sizeof (Line[0]);
++  Index    = 0;
++  Out      = 0;
++  while ((Text[Index] != '\0') && (Out + 2 < Capacity)) {
++    if (Text[Index] == '\n') {
++      Line[Out++] = L'\r';
++      Line[Out++] = L'\n';
++      Index++;
++      continue;
++    }
++    Line[Out++] = (CHAR16)Text[Index++];
++  }
++  Line[Out] = L'\0';
++  gST->ConOut->OutputString (gST->ConOut, Line);
++}
++
++/**
++  打印一行 `[OP8P:nnn] <Name>`。
++
++  @param[in] Stage  阶段编号（只取低 3 位）。
++  @param[in] Name   阶段名字（ASCII，可为 NULL）。
++**/
++STATIC VOID
++Op8pStageEmit (
++  IN UINT32       Stage,
++  IN CONST CHAR8  *Name
++  )
++{
++  CHAR8  Line[96];
++  CHAR8  Number[4];
++  UINTN  Out;
++  UINTN  Index;
++  UINTN  Capacity;
++
++  Capacity = sizeof (Line) / sizeof (Line[0]);
++  Op8pStageFormatUint ((UINT64)(Stage % 1000), 3, 10, Number);
++
++  Out = 0;
++  Line[Out++] = '[';
++  Line[Out++] = 'O';
++  Line[Out++] = 'P';
++  Line[Out++] = '8';
++  Line[Out++] = 'P';
++  Line[Out++] = ':';
++  for (Index = 0; Index < 3; Index++) {
++    Line[Out++] = Number[Index];
++  }
++  Line[Out++] = ']';
++  Line[Out++] = ' ';
++
++  for (Index = 0; (Name != NULL) && (Name[Index] != '\0') && (Out + 2 < Capacity); Index++) {
++    Line[Out++] = Name[Index];
++  }
++  Line[Out++] = '\n';
++  Line[Out]   = '\0';
++
++  Op8pStageWriteAscii (Line);
++}
++
++/**
++  打印停机行 `[OP8P:HALT] stage=nnn`（停机门专用，格式固定便于照片核对）。
++**/
++STATIC VOID
++Op8pStageHaltNotice (
++  IN UINT32  Stage
++  )
++{
++  CHAR8  Line[48];
++
++  Op8pStageFormatUint ((UINT64)(Stage % 1000), 3, 10, &Line[0]);
++  Line[3]  = '\0';
++  Op8pStageWriteAscii ("[OP8P:HALT] stage=");
++  Op8pStageWriteAscii (Line);
++  Op8pStageWriteAscii ("\n");
++}
++
++#else  /* !OP8P_STAGE_DXE_CONOUT -- SEC/PEI 阶段：没有 ConOut */
++
++/**
++  SEC/PEI 阶段没有控制台：RELEASE 下这里什么都不做（MDEPKG_NDEBUG 把 DEBUG 编译掉），
++  DEBUG 构建下退化成一行 DEBUG 输出（UART 未启用时不可见，但不会发散）。
++
++  @param[in] Stage  阶段编号。
++  @param[in] Name   阶段名字（PEI 侧不使用，保留参数以统一调用形式）。
++**/
++STATIC VOID
++Op8pStageEmit (
++  IN UINT32       Stage,
++  IN CONST CHAR8  *Name
++  )
++{
++  DEBUG ((DEBUG_INFO, "[OP8P] stage=%d\n", Stage));
++  (VOID)Name;
++}
++
++/**
++  SEC/PEI 阶段的停机通知：无控制台，只能靠"停住"这一现象本身（见 docs/DEBUG.md）。
++
++  @param[in] Stage  阶段编号。
++**/
++STATIC VOID
++Op8pStageHaltNotice (
++  IN UINT32  Stage
++  )
++{
++  DEBUG ((DEBUG_INFO, "[OP8P:HALT] stage=%d\n", Stage));
++}
++
++#endif  /* OP8P_STAGE_DXE_CONOUT */
++
++/**
++  停机门：`PcdOp8pHaltStage == Stage` 时打印停机行并死循环。
++
++  设计约束：**先打印再停**，这样照片上同时有编号和"最后一行"两个证据。
++  用 FixedPcdGet32（编译期常量）而不是 PcdGet32：不依赖 PcdLib 运行时实例，
++  SEC/PEI/DXE 三个相位都能安全使用。
++
++  @param[in] Stage  阶段编号。
++**/
++#define OP8P_STAGE_HALT_GATE(Stage)                                    \
++  do {                                                                 \
++    if ((UINT32)(Stage) == (UINT32)FixedPcdGet32 (PcdOp8pHaltStage)) { \
++      Op8pStageHaltNotice ((UINT32)(Stage));                           \
++      CpuDeadLoop ();                                                  \
++    }                                                                  \
++  } while (FALSE)
++
++/**
++  标记阶段：打印 `[OP8P:nnn] Name` 后过停机门。
++
++  @param[in] Stage  阶段编号（见文件头编号表）。
++  @param[in] Name   阶段名字（ASCII 短名，会原样打到屏上）。
++**/
++#define OP8P_STAGE_MARK(Stage, Name)   \
++  do {                                 \
++    Op8pStageEmit ((UINT32)(Stage), (Name)); \
++    OP8P_STAGE_HALT_GATE (Stage);      \
++  } while (FALSE)
++
++#endif /* OP8P_STAGE_H_ */
+diff --git a/Platform/Oneplus/sm8250/Library/instantnoodlep/PlatformMemoryMapLib/PlatformMemoryMapLib.c b/Platform/Oneplus/sm8250/Library/instantnoodlep/PlatformMemoryMapLib/PlatformMemoryMapLib.c
+index 2c924c1..244dd01 100644
+--- a/Platform/Oneplus/sm8250/Library/instantnoodlep/PlatformMemoryMapLib/PlatformMemoryMapLib.c
++++ b/Platform/Oneplus/sm8250/Library/instantnoodlep/PlatformMemoryMapLib/PlatformMemoryMapLib.c
+@@ -1,6 +1,8 @@
+ #include <Library/BaseLib.h>
+ #include <Library/PlatformMemoryMapLib.h>
+ 
++#include <Op8pStage.h>
++
+ static ARM_MEMORY_REGION_DESCRIPTOR_EX gDeviceMemoryDescriptorEx[] = {
+ 	/* Hypervisor seems needed for windows boot? */
+ 	{"Hypervisor",       0x80000000, 0x00600000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
+@@ -63,7 +65,15 @@ static ARM_MEMORY_REGION_DESCRIPTOR_EX gDeviceMemoryDescriptorEx[] = {
+ 	{"Terminator", 0, 0, 0, 0, 0, 0, 0}
+ };
+ 
++/// 只报一次：GetPlatformMemoryMap() 会被查表逻辑反复调用，不能每次都打。
++STATIC BOOLEAN mOp8pStageDeviceMapReported = FALSE;
++
+ ARM_MEMORY_REGION_DESCRIPTOR_EX *GetPlatformMemoryMap()
+ {
++  if (!mOp8pStageDeviceMapReported) {
++    mOp8pStageDeviceMapReported = TRUE;
++    OP8P_STAGE_MARK (OP8P_STAGE_DEVICE_MEMMAP, "device memmap");
++  }
++
+   return gDeviceMemoryDescriptorEx;
+ }
+diff --git a/Platform/Oneplus/sm8250/Library/instantnoodlep/PlatformMemoryMapLib/PlatformMemoryMapLib.inf b/Platform/Oneplus/sm8250/Library/instantnoodlep/PlatformMemoryMapLib/PlatformMemoryMapLib.inf
+index a0c806f..3d3e46b 100644
+--- a/Platform/Oneplus/sm8250/Library/instantnoodlep/PlatformMemoryMapLib/PlatformMemoryMapLib.inf
++++ b/Platform/Oneplus/sm8250/Library/instantnoodlep/PlatformMemoryMapLib/PlatformMemoryMapLib.inf
+@@ -25,3 +25,6 @@
+ 
+ [LibraryClasses]
+   BaseLib
++
++[FixedPcd]
++  gQcomTokenSpaceGuid.PcdOp8pHaltStage
+diff --git a/Platform/Oneplus/sm8250/instantnoodlep.dsc b/Platform/Oneplus/sm8250/instantnoodlep.dsc
+index 0c25069..c2db370 100644
+--- a/Platform/Oneplus/sm8250/instantnoodlep.dsc
++++ b/Platform/Oneplus/sm8250/instantnoodlep.dsc
+@@ -23,6 +23,10 @@
+   # Simple Init
+   gSimpleInitTokenSpaceGuid.PcdGuiDefaultDPI|320
+ 
++  # OP8P 诊断停机门（默认 0 = 不停机）。改成 1..9 即停在该阶段的打印之后；
++  # 编号表与落点见 Platform/Oneplus/sm8250/Include/Op8pStage.h，判读见 docs/DEBUG.md。
++  gQcomTokenSpaceGuid.PcdOp8pHaltStage|0
++
+   gRenegadePkgTokenSpaceGuid.PcdDeviceVendor|"Oneplus"
+   gRenegadePkgTokenSpaceGuid.PcdDeviceProduct|"8 Pro"
+   gRenegadePkgTokenSpaceGuid.PcdDeviceCodeName|"instantnoodlep"
+diff --git a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
+index 8f3cb32..2b1460a 100644
+--- a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
++++ b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
+@@ -35,6 +35,10 @@
+ 
+ #include "PlatformBm.h"
+ 
++// OP8P 诊断：本模块 INF 已声明 UefiBootServicesTableLib，DXE 阶段可走 ConOut。
++#define OP8P_STAGE_DXE_CONOUT 1
++#include <Op8pStage.h>
++
+ #define DP_NODE_LEN(Type)                                                      \
+   {                                                                            \
+     (UINT8)sizeof(Type), (UINT8)(sizeof(Type) >> 8)                            \
+@@ -480,6 +484,8 @@ VOID PlatformRegisterOptionsAndKeys(VOID)
+ **/
+ VOID EFIAPI PlatformBootManagerBeforeConsole(VOID)
+ {
++  OP8P_STAGE_MARK (OP8P_STAGE_BDS_ENTRY, "bds entry");
++
+   //
+   // Signal EndOfDxe PI Event
+   //
+diff --git a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+index e9b6eda..ece68f9 100644
+--- a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
++++ b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+@@ -58,6 +58,7 @@
+   gEfiMdePkgTokenSpaceGuid.PcdUgaConsumeSupport
+ 
+ [FixedPcd]
++  gQcomTokenSpaceGuid.PcdOp8pHaltStage
+   gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable
+   gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString
+   gEfiMdePkgTokenSpaceGuid.PcdUartDefaultBaudRate
+diff --git a/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.c b/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.c
+index d5d6fe1..3d3ad34 100644
+--- a/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.c
++++ b/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.c
+@@ -13,6 +13,11 @@
+ #include <Protocol/GraphicsOutput.h>
+ #include <Uefi.h>
+ 
++// OP8P 诊断：本模块在 DXE 阶段，且 INF 已声明 UefiBootServicesTableLib，
++// 因此允许走 gST->ConOut 打印阶段行。
++#define OP8P_STAGE_DXE_CONOUT 1
++#include <Op8pStage.h>
++
+ /// Defines
+ /*
+  * Convert enum video_log2_bpp to bytes and bits. Note we omit the outer
+@@ -160,6 +165,8 @@ SimpleFbDxeInitialize(
+   EFI_STATUS Status             = EFI_SUCCESS;
+   EFI_HANDLE hUEFIDisplayHandle = NULL;
+ 
++  OP8P_STAGE_MARK (OP8P_STAGE_DISPLAY_DRIVER, "display driver");
++
+   /* Retrieve simple frame buffer from pre-SEC bootloader */
+   DEBUG(
+       (EFI_D_ERROR,
+diff --git a/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf b/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+index c3a64de..7ab60c8 100644
+--- a/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
++++ b/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+@@ -35,6 +35,7 @@
+   gEfiCpuArchProtocolGuid
+ 
+ [FixedPcd]
++  gQcomTokenSpaceGuid.PcdOp8pHaltStage
+   gQcomTokenSpaceGuid.PcdMipiFrameBufferAddress
+   gQcomTokenSpaceGuid.PcdMipiFrameBufferWidth
+   gQcomTokenSpaceGuid.PcdMipiFrameBufferHeight
+diff --git a/Silicon/Qualcomm/QcomPkg/Library/DxeAslUpdateLib/DxeAslUpdateLib.c b/Silicon/Qualcomm/QcomPkg/Library/DxeAslUpdateLib/DxeAslUpdateLib.c
+index 7f78a3f..3049a58 100755
+--- a/Silicon/Qualcomm/QcomPkg/Library/DxeAslUpdateLib/DxeAslUpdateLib.c
++++ b/Silicon/Qualcomm/QcomPkg/Library/DxeAslUpdateLib/DxeAslUpdateLib.c
+@@ -15,6 +15,8 @@
+ #include <Uefi/UefiBaseType.h>
+ #include <Uefi/UefiSpec.h>
+ #include <Library/UefiBootServicesTableLib.h>
++
++#include <Op8pStage.h>
+ #include <Library/DebugLib.h>
+ #include <Library/UefiLib.h>
+ #include <Library/BaseMemoryLib.h>
+@@ -41,6 +43,8 @@ InitializeAslUpdateLib (
+ {
+   EFI_STATUS  Status;
+ 
++  OP8P_STAGE_MARK (OP8P_STAGE_ACPI_INJECT, "acpi inject");
++
+   ///
+   /// Locate ACPI tables
+   ///
+diff --git a/Silicon/Qualcomm/QcomPkg/Library/DxeAslUpdateLib/DxeAslUpdateLib.inf b/Silicon/Qualcomm/QcomPkg/Library/DxeAslUpdateLib/DxeAslUpdateLib.inf
+index f1e8a81..a1f7624 100755
+--- a/Silicon/Qualcomm/QcomPkg/Library/DxeAslUpdateLib/DxeAslUpdateLib.inf
++++ b/Silicon/Qualcomm/QcomPkg/Library/DxeAslUpdateLib/DxeAslUpdateLib.inf
+@@ -37,3 +37,6 @@
+ [Protocols]
+   gEfiAcpiTableProtocolGuid ## CONSUMES
+   gEfiAcpiSdtProtocolGuid ## CONSUMES
++
++[FixedPcd]
++  gQcomTokenSpaceGuid.PcdOp8pHaltStage
+diff --git a/Silicon/Qualcomm/QcomPkg/PrePi/Pi.c b/Silicon/Qualcomm/QcomPkg/PrePi/Pi.c
+index 6639f62..3b95cf1 100755
+--- a/Silicon/Qualcomm/QcomPkg/PrePi/Pi.c
++++ b/Silicon/Qualcomm/QcomPkg/PrePi/Pi.c
+@@ -12,6 +12,7 @@
+ #include <Ppi/GuidedSectionExtraction.h>
+ 
+ #include "Pi.h"
++#include <Op8pStage.h>
+ 
+ #define IS_XIP()  (((UINT64)FixedPcdGet64 (PcdFdBaseAddress) > mSystemMemoryEnd) ||\
+                   ((FixedPcdGet64 (PcdFdBaseAddress) + FixedPcdGet32 (PcdFdSize)) <= FixedPcdGet64 (PcdSystemMemoryBase)))
+@@ -36,6 +37,8 @@ PrePiMain(
+   UINTN UefiMemoryBase = 0;
+   UINTN UefiMemorySize = 0;
+ 
++  OP8P_STAGE_MARK (OP8P_STAGE_SEC_PREPI_ENTRY, "PrePiMain");
++
+   // Architecture-specific initialization
+   // Enable Floating Point
+   ArmEnableVFP();
+diff --git a/Silicon/Qualcomm/QcomPkg/PrePi/PrePi.inf b/Silicon/Qualcomm/QcomPkg/PrePi/PrePi.inf
+index 5610d92..4d10b2c 100755
+--- a/Silicon/Qualcomm/QcomPkg/PrePi/PrePi.inf
++++ b/Silicon/Qualcomm/QcomPkg/PrePi/PrePi.inf
+@@ -61,6 +61,7 @@
+   gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString
+ 
+ [FixedPcd]
++  gQcomTokenSpaceGuid.PcdOp8pHaltStage
+   gArmTokenSpaceGuid.PcdSystemMemoryBase
+   gArmTokenSpaceGuid.PcdSystemMemorySize
+   gArmTokenSpaceGuid.PcdCpuVectorBaseAddress
+diff --git a/Silicon/Qualcomm/QcomPkg/QcomPkg.dec b/Silicon/Qualcomm/QcomPkg/QcomPkg.dec
+index 3c9ec50..6bdac2a 100755
+--- a/Silicon/Qualcomm/QcomPkg/QcomPkg.dec
++++ b/Silicon/Qualcomm/QcomPkg/QcomPkg.dec
+@@ -7,6 +7,9 @@
+ [Includes]
+   Include
+   GPLDrivers/Include
++  # OP8P 诊断头文件目录（Platform/Oneplus/sm8250/Include/Op8pStage.h）。
++  # 注意：本 DEC 的 [Includes] 允许工作区相对路径（同 GPLDrivers/Include 的先例）。
++  Platform/Oneplus/sm8250/Include
+ 
+ [Guids]
+   gQcomTokenSpaceGuid             = { 0x882f8c2b, 0x9646, 0x435f, { 0x8d, 0xe5, 0xf2, 0x08, 0xff, 0x80, 0xc1, 0xbd } }
+@@ -40,6 +43,8 @@
+   gEfiClockProtocolGuid             = { 0x241afae6, 0x885f, 0x4f6c, { 0xa7, 0xea, 0xc2, 0x8e, 0xab, 0x79, 0xc3, 0xe5 } }
+ 
+ [PcdsFixedAtBuild.common]
++  # OP8P 诊断停机门：0 = 不停机；n = 停在第 n 号阶段（见 Op8pStage.h 编号表）。
++  gQcomTokenSpaceGuid.PcdOp8pHaltStage|0|UINT32|0x00000a7f0
+   # Memory allocation
+   gQcomTokenSpaceGuid.PcdUefiMemPoolBase|0|UINT64|0x00000a106
+   gQcomTokenSpaceGuid.PcdUefiMemPoolSize|0|UINT32|0x00000a107
+diff --git a/Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformPrePiLib.inf b/Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformPrePiLib.inf
+index 6646b2f..cea875c 100755
+--- a/Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformPrePiLib.inf
++++ b/Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformPrePiLib.inf
+@@ -57,6 +57,7 @@
+   gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString
+ 
+ [FixedPcd]
++  gQcomTokenSpaceGuid.PcdOp8pHaltStage
+   gQcomTokenSpaceGuid.PcdMipiFrameBufferAddress
+   gQcomTokenSpaceGuid.PcdMipiFrameBufferWidth
+   gQcomTokenSpaceGuid.PcdMipiFrameBufferHeight
+diff --git a/Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformUtils.c b/Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformUtils.c
+index 1ef6e4a..ac2df64 100755
+--- a/Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformUtils.c
++++ b/Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformUtils.c
+@@ -13,6 +13,8 @@
+ 
+ #include "PlatformUtils.h"
+ 
++#include <Op8pStage.h>
++
+ 
+ VOID InitializeSharedUartBuffers(VOID)
+ {
+@@ -44,6 +46,8 @@ VOID SetWatchdogState(BOOLEAN Enable)
+ 
+ VOID PlatformInitialize()
+ {
++  OP8P_STAGE_MARK (OP8P_STAGE_PLATFORM_INIT, "platform init");
++
+   UartInit();
+ 
+   // Disable WatchDog Timer
