@@ -22,6 +22,11 @@
 #   ~ GPLDrivers/Drivers/BootSlotDxe/BootSlotDxe.c / .inf             （006）
 #   ~ Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c（007）
 #   ~ 上述 7 个模块 INF 的 [FixedPcd] 段（声明 PcdOp8pHaltStage）
+#   ~ Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+#     的 [Packages] 段补一行 Silicon/Qualcomm/QcomPkg/QcomPkg.dec ——
+#     7 个 INF 里只有它原本没列 QcomPkg.dec，缺它会在解析期 error 4000：
+#       Value of Guid [gQcomTokenSpaceGuid] is not found under [Guids] section
+#     （CI run #29 实测；生成器由 DEC_BY_TOKEN_SPACE + validate_inf_packages 保证）
 #
 # 失效时怎么排查（git apply --check 报 rejected / context does not match）
 #   1) 先确认上游 commit 与 meta 一致：git -C <.upstream/edk2-msm> rev-parse HEAD
@@ -30,6 +35,9 @@
 #   3) 报 "[FixedPcd]" 相关 → 上游 INF 结构变了，手工在 [FixedPcd] 段下加一行
 #      gQcomTokenSpaceGuid.PcdOp8pHaltStage
 #   4) 报 Op8pStage.h 已存在 → 该 commit 已经带补丁；用 --reverse --check 判定后跳过
+#   5) 构建期报 error 4000（Value of Guid [gQcomTokenSpaceGuid] is not found）→
+#      那个 INF 的 [Packages] 缺 Silicon/Qualcomm/QcomPkg/QcomPkg.dec；
+#      正常不会发生：注入 PCD 的 INF 由 _ensure_packages_dec() 自动补、并断言
 #
 # 不做的事（诚实边界）
 #   - 不接管异常处理路径（在 git submodule Common/edk2，本轮未拉取）
@@ -435,10 +443,18 @@ index 8f3cb32..2b1460a 100644
    // Signal EndOfDxe PI Event
    //
 diff --git a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
-index e9b6eda..ece68f9 100644
+index e9b6eda..194e5f3 100644
 --- a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
 +++ b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
-@@ -58,6 +58,7 @@
+@@ -35,6 +35,7 @@
+   ShellPkg/ShellPkg.dec
+   Platform/RenegadePkg/RenegadePkg.dec
+   SimpleInit.dec
++  Silicon/Qualcomm/QcomPkg/QcomPkg.dec
+ 
+ [LibraryClasses]
+   BaseLib
+@@ -58,6 +59,7 @@
    gEfiMdePkgTokenSpaceGuid.PcdUgaConsumeSupport
  
  [FixedPcd]
