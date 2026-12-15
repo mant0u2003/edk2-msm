@@ -265,20 +265,17 @@ build_args() {
 }
 
 # 上游封装调用（`build.sh --device <device>` 是线上 CI 已跑通的路径）
+#
+# 2026-12-15 修（首次真 CI 跑 diag 时暴露）：
+#   上游 build.sh 的 getopt 里：-D == --distclean（git clean -xdf 后 exit 0）、
+#   -b == --boot（构建完去 fastboot boot）；构建模式是 -r|--release MODE。
+#   因此 profile 的 "-D OP8P_PROFILE=xx" 只能出现在 BaseTools 命令行（BUILD_ARGS，
+#   记录用），**绝不能**塞进上游封装命令：否则 diag 一构建，上游先 distclean
+#   把树（连同刚打的补丁）清掉并 10ms 内返回 0，表现为"构建返回 0 但没有产出 img"。
 upstream_args() {
   UPSTREAM_ARGS=("--device" "$DEVICE")
   if [ "$MODE" != "RELEASE" ]; then
-    UPSTREAM_ARGS+=("-b" "$MODE")
-  fi
-  local pdef
-  pdef="$(profile_defines)"
-  if [ -n "$pdef" ]; then
-    # shellcheck disable=SC2206
-    UPSTREAM_ARGS+=($pdef)
-  fi
-  if [ -n "$EXTRA_DEFINES" ]; then
-    # shellcheck disable=SC2206
-    UPSTREAM_ARGS+=($EXTRA_DEFINES)
+    UPSTREAM_ARGS+=("-r" "$MODE")
   fi
 }
 
