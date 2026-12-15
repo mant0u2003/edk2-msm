@@ -1,0 +1,23 @@
+# 变体定义 —— "变量名 → 构建参数"的唯一真源（可被脚本消费的纯数据，不含逻辑）
+#
+# 说明
+#   - `scripts/build.sh` 目前用一张 bash 镜像表解析 v1（T03 引入 ci/profiles.sh 后
+#     改为直接读本文件，并删除镜像表）。PRE-T03 期间两处必须保持一致，改这里就要
+#     同步改 build.sh 的 apply_variant()。
+#   - `haltStage: 0xFFFFFFFF` 表示"不停机"（停机门见 ARCHITECTURE A3.1）。
+#   - `debug: false` 对应 `-b RELEASE`，`true` 对应 `-b DEBUG`。
+#   - 尺寸纪律（ARCHITECTURE F5）：FVMAIN_COMPACT 余量仅 1,296,128 B（17.6%），
+#     任何 debug=true 的变体都必须绑定 L1 或更小的 profile。
+#
+# T01 只登记 v1 基线；v2–v5 由 T03 加入（见 ARCHITECTURE A5.3 的示例）。
+
+version: 1
+device: instantnoodlep
+
+variants:
+  v1:
+    profile: L0
+    debug: false
+    haltStage: 0xFFFFFFFF
+    defines: []
+    note: "现状基线（RELEASE + 全量 198 个 inf）—— 可复现屏幕上的 Data abort 转储"
