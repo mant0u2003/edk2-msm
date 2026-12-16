@@ -80,7 +80,7 @@ case "$PROFILE" in
   # 补丁由 scripts/build.sh 在构建前调用 ci/apply_patches.sh 应用（幂等），
   # 本脚本只负责把 profile 原样透传，不自己解析 .inc（避免两处真源）。
   L0|L1|L2|L3|L4|diag) : ;;
-  *) die 2 "未知 --profile：$PROFILE（允许 L0/L1/L2/L3/L4/diag）" ;;
+  *) [ -f "$REPO_ROOT/config/profiles/$PROFILE.inc" ] || die 2 "未知 --profile：$PROFILE（允许 L0/L1/L2/L3/L4/diag；或自备 config/profiles/$PROFILE.inc）" ;;
 esac
 
 # 上游 edk2-msm 树：默认仓库根（线上 CI 的形态就是把 build.sh 放在仓库根），
