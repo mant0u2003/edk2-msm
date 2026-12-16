@@ -182,7 +182,7 @@ jobs:
           # PRE-T03 没有变体矩阵，构建身份就是 profile+mode，这里把 profile 当 variant 传，
           # 让 symbols 包名与 img 包名（img-<device>-<profile>-<mode>）对得上。
           bash ci/upload_symbols.sh \
-            --build-dir Build \
+            --build-dir workspace/Build \
             --log build.log \
             --out "symbols-${DEVICE}-${PROFILE}-${MODE}.zip" \
             --device "$DEVICE" \
