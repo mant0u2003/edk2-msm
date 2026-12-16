@@ -112,7 +112,15 @@ echo "==================================================================="
 if [ "$SKIP_DEPS" -eq 0 ]; then
   echo "=== 1. 安装依赖（无 WineHQ）==="
   if command -v sudo >/dev/null 2>&1; then
-    sudo apt-get update -qq
+    # 2026-12-16: GitHub runner 镜像自带的 packages.microsoft.com 源会偶发 403/"no longer signed"
+    # （实测 run #33：E: Failed to fetch .../packages.microsoft.com/ubuntu/24.04/prod/... 403 Forbidden），
+    # 使 apt-get update 直接 rc=100。这里做两级容错：先移除 microsoft/azure 源再重试；仍失败则告警继续
+    # （install 若真缺包会失败并打印明确的缺包名，不会被这里掩盖）。
+    if ! sudo apt-get update -qq; then
+      echo "[ci] [WARN] apt-get update 失败（坏源），移除 microsoft/azure 源后重试" >&2
+      sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* 2>/dev/null || true
+      sudo apt-get update -qq || echo "[ci] [WARN] apt-get update 仍失败：继续尝试用已有包列表安装" >&2
+    fi
     sudo apt-get install -y -qq \
       build-essential uuid-dev iasl git nasm \
       gcc-aarch64-linux-gnu abootimg \
