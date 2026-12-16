@@ -27,6 +27,8 @@ on:
           - L3
           - L4
           - diag
+          - p1
+          - p2
       mode:
         description: "构建模式（DEBUG 会膨胀，必须搭配裁剪 profile）"
         required: false
@@ -111,13 +113,13 @@ jobs:
 
 
       - name: 应用诊断补丁（仅 diag / L1）
-        if: ${{ inputs.profile == 'diag' || inputs.profile == 'L1' }}
+        if: ${{ inputs.profile == 'diag' || inputs.profile == 'L1' || inputs.profile == 'p1' || inputs.profile == 'p2' }}
         run: |
           set -euo pipefail
           bash ci/apply_patches.sh --repo "$EDK2_MSM_DIR" --profile "$PROFILE"
 
       - name: 补丁落点自检（仅 diag / L1）
-        if: ${{ inputs.profile == 'diag' || inputs.profile == 'L1' }}
+        if: ${{ inputs.profile == 'diag' || inputs.profile == 'L1' || inputs.profile == 'p1' || inputs.profile == 'p2' }}
         run: |
           set -euo pipefail
           COUNT="$(grep -rn 'OP8P_STAGE_MARK' "$EDK2_MSM_DIR/Platform" "$EDK2_MSM_DIR/Silicon" \
