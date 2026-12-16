@@ -476,7 +476,9 @@ case "$MODE" in
 esac
 case "$PROFILE" in
   L0|L1|L2|L3|L4|diag) : ;;
-  *) die 2 "未知 profile：$PROFILE（允许 L0/L1/L2/L3/L4/diag；新增 profile 需 config/profiles/$PROFILE.inc）" ;;
+  *) if [ ! -f "$REPO_ROOT/config/profiles/$PROFILE.inc" ]; then
+       die 2 "未知 profile：$PROFILE（允许 L0/L1/L2/L3/L4/diag；或自备 config/profiles/$PROFILE.inc）"
+     fi ;;
 esac
 
 # ---------------------------------------------------------------------------
