@@ -3,6 +3,10 @@
 #
 # 目的：在 BDS 入口把"已加载模块 + ImageBase/ImageSize"打到屏上，
 #       让一张崩溃照片同时带 BASE 与 ELR，离线就能把 ELR 反查成函数。
+# 2026-12 追加：USB/PCI 计数 + 12 秒驻留（USB 零枚举排查）。
+#   [OP8P:USB] Usb2Hc handles = N / [OP8P:PCI] PciIo handles = N
+#   [OP8P:WAIT] photo in N s（SetCursorPosition 原地刷新；不刷屏、不顶掉模块表）
+#   为什么必须驻留：SimpleInit 图形菜单约 29 s 后秒级盖掉这一屏，来不及拍。
 #
 # meta
 #   upstream_url    : https://github.com/mant0u2003/edk2-msm
@@ -12,11 +16,15 @@
 #                     与 PCD；若只想拿模块表，可只应用本补丁（Include 路径仍需 0001 的
 #                     QcomPkg.dec [Includes] 改动，见下方注意事项）
 #
-# 适用文件（新增 1 个 / 修改 1 个）
+# 适用文件（新增 1 个 / 修改 2 个）
 #   + Platform/Oneplus/sm8250/Include/Op8pDiag.h
 #   ~ Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
-#       PlatformBootManagerAfterConsole 入口 dump 一次（最值钱的一屏）
-#       PlatformBootManagerWaitCallback 每次超时回调再 dump 一次
+#       PlatformBootManagerAfterConsole：dump + 探 USB/PCI + 驻留 12 s（最值钱的一屏）
+#       PlatformBootManagerUnableToBoot：再 dump 一次（「什么都起不来」那一屏）
+#   ~ Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+#       [Protocols] 补 gEfiUsb2HcProtocolGuid / gEfiPciIoProtocolGuid
+#       （源码直接引用了它们；AutoGen 只为 [Protocols] 里列出的 GUID 生成定义，
+#        缺了是链接期 undefined external —— 与 CI run #29 的 error 4000 同类）
 #
 # 注意事项
 #   - PlatformBootManagerLib.inf 必须已声明 `gEfiLoadedImageProtocolGuid`
@@ -28,14 +36,17 @@
 #   1) PlatformBm.c rejected → 上游改过 BDS 入口；把两处 dump 调用插到新的入口即可
 #   2) 编不过 "gEfiLoadedImageProtocolGuid undeclared" → INF 的 [Protocols] 少了这一项
 #   3) 编不过 "gST undeclared" → INF 的 [LibraryClasses] 少了 UefiBootServicesTableLib
+#   4) 链接期 "undefined reference to gEfiUsb2HcProtocolGuid / gEfiPciIoProtocolGuid" →
+#      PlatformBootManagerLib.inf 的 [Protocols] 少了那两行；正常不会发生（生成器由
+#      DIAG_PROTOCOLS + _ensure_inf_protocols + validate_inf_protocols 保证）
 # =============================================================================
 
 diff --git a/Platform/Oneplus/sm8250/Include/Op8pDiag.h b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
 new file mode 100644
-index 0000000..02778ee
+index 0000000..61944aa
 --- /dev/null
 +++ b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,509 @@
 +/** @file
 +  OP8P 模块表 dump（一加 8 Pro bring-up 诊断，patches/0002-dump-enhance.patch）。
 +
@@ -53,6 +64,16 @@ index 0000000..02778ee
 +    [OP8P:MOD] #01 base=00000000C1A00000 size=00000000001F0000
 +    [OP8P:MOD] #02 base=00000000C2B00000 size=00000000000A0000
 +  最多 OP8P_DIAG_MAX_MODULES 条（80x25 屏装得下；再多就挤掉 boot logo 的有效信息）。
++
++  2026-12 追加（真机 USB 零枚举之后，用来判"驱动到没到 / 控制器起没起"）：
++  ------------------------------------------------------
++    [OP8P:USB] Usb2Hc handles = 0      LocateHandleBuffer(gEfiUsb2HcProtocolGuid)
++    [OP8P:PCI] PciIo handles = 0       LocateHandleBuffer(gEfiPciIoProtocolGuid)
++    [OP8P:WAIT] photo in 12 s          12 秒驻留倒计时（同一行原地刷新）
++  前两条是**计数**不是结论：`Usb2Hc=0` 要配合模块表里有没有 `XhciDxe` 才能分辨
++  "没加载"与"加载了没起来"（判读表见 docs/DEBUG.md §8.7）。
++  第三条存在的原因：SimpleInit 图形菜单在约 29 秒后**秒级盖掉**这张屏，
++  AfterConsole 打的字根本来不及拍 —— 所以必须自己停住 12 秒。
 +
 +  为什么不用 PrintLib / DEBUG()
 +  ----------------------------
@@ -77,6 +98,8 @@ index 0000000..02778ee
 +#include <Uefi.h>
 +#include <Library/UefiBootServicesTableLib.h>
 +#include <Protocol/LoadedImage.h>
++#include <Protocol/PciIo.h>             // gEfiPciIoProtocolGuid（数量 = PCI 枚举是否发生）
++#include <Protocol/Usb2HostController.h> // gEfiUsb2HcProtocolGuid（数量 = 主机控制器有没有被产出）
 +
 +///
 +/// 最多打印多少条模块（屏幕行数有限）
@@ -314,6 +337,185 @@ index 0000000..02778ee
 +  gBS->FreePool (Handles);
 +}
 +
++/**
++  以十进制追加 Value（不补前导 0，按实际位数）。
++
++  @param[in]     Value     待转换值。
++  @param[out]    Out       目标缓冲。
++  @param[in]     Capacity  Out 的容量（字节，含结尾 NUL 位）。
++  @param[in,out] Offset    当前写入位置。
++  @return 新的写入位置。
++**/
++STATIC UINTN
++Op8pDiagAppendUintDec (
++  IN UINTN    Value,
++  OUT CHAR8   *Out,
++  IN UINTN    Capacity,
++  IN UINTN    Offset
++  )
++{
++  CHAR8  Digits[24];
++  UINTN  Count;
++
++  Count = 0;
++  do {
++    Digits[Count++] = (CHAR8)('0' + (Value % 10));
++    Value           = Value / 10;
++  } while ((Value != 0) && (Count < sizeof (Digits)));
++
++  while ((Count > 0) && (Offset + 1 < Capacity)) {
++    Count--;
++    Out[Offset++] = Digits[Count];
++  }
++  return Offset;
++}
++
++/**
++  统计并打印"某个协议当前有多少句柄"（`LocateHandleBuffer(ByProtocol)`）。
++
++  输出一行：
++    [OP8P:USB] Usb2Hc handles = 1
++    [OP8P:PCI] PciIo handles = 3
++  **查询失败要写成 `= 0 (locate failed)`，不能和"真的是 0 个句柄"混成一个数字** ——
++  否则"XhciDxe 没起来"和"这次查询本身写错了"分不开。
++
++  @param[in] Tag           抬头：`USB` / `PCI`。
++  @param[in] Name          协议短名：`Usb2Hc` / `PciIo`。
++  @param[in] ProtocolGuid  协议 GUID。
++  @return 句柄数（查询失败返回 0）。
++**/
++STATIC UINTN
++Op8pDiagCountHandles (
++  IN CONST CHAR8  *Tag,
++  IN CONST CHAR8  *Name,
++  IN EFI_GUID     *ProtocolGuid
++  )
++{
++  EFI_STATUS  Status;
++  EFI_HANDLE  *Handles;
++  UINTN       HandleCount;
++  UINTN       Out;
++  CHAR8       Line[OP8P_DIAG_LINE_SIZE];
++
++  Handles     = NULL;
++  HandleCount = 0;
++
++  if ((gBS == NULL) || (gBS->LocateHandleBuffer == NULL) || (gBS->FreePool == NULL)) {
++    Status = EFI_NOT_AVAILABLE_YET;
++  } else {
++    Status = gBS->LocateHandleBuffer (ByProtocol, ProtocolGuid, NULL, &HandleCount, &Handles);
++  }
++
++  Out  = 0;
++  Out  = Op8pDiagAppendText ("[OP8P:", Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendText (Tag, Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendText ("] ", Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendText (Name, Line, sizeof (Line), Out);
++  Out  = Op8pDiagAppendText (" handles = ", Line, sizeof (Line), Out);
++  if (EFI_ERROR (Status)) {
++    HandleCount = 0;
++    Out         = Op8pDiagAppendUintDec (0, Line, sizeof (Line), Out);
++    Out         = Op8pDiagAppendText (" (locate failed)", Line, sizeof (Line), Out);
++  } else {
++    Out = Op8pDiagAppendUintDec (HandleCount, Line, sizeof (Line), Out);
++  }
++  Out       = Op8pDiagAppendText ("\n", Line, sizeof (Line), Out);
++  Line[Out] = '\0';
++
++  Op8pDiagWriteAscii (Line);
++
++  if (!EFI_ERROR (Status) && (Handles != NULL)) {
++    gBS->FreePool (Handles);
++  }
++  return HandleCount;
++}
++
++/**
++  探 USB 主机控制器 / PCI IO 两个计数（各打一行 `[OP8P:USB]` / `[OP8P:PCI]`）。
++
++  判读（完整表见 docs/DEBUG.md §8.7）：
++    - `Usb2Hc handles >= 1` → XhciDxe 起来了并产出了主机控制器；
++    - `Usb2Hc == 0` 且模块表里**有** `XhciDxe` → 驱动加载了但没绑定/没起来；
++    - `Usb2Hc == 0` 且模块表里**没有** `XhciDxe` → 驱动压根没被加载（打包/depex）；
++    - `PciIo >= 1` → 至少发生过一次 PCI 枚举；`PciIo == 0` → 连总线都没扫过。
++**/
++STATIC VOID
++Op8pDiagProbeUsbAndPci (VOID)
++{
++  Op8pDiagCountHandles ("USB", "Usb2Hc", &gEfiUsb2HcProtocolGuid);
++  Op8pDiagCountHandles ("PCI", "PciIo", &gEfiPciIoProtocolGuid);
++}
++
++/**
++  原地驻留 `Seconds` 秒，每秒刷新一行倒计时，给用户时间拍照。
++
++  为什么必须有这段驻留：SimpleInit 的图形菜单大约 29 秒后出现并**秒级**盖掉这段屏，
++  上面刚打的模块表与 USB/PCI 计数来不及拍（12-16 实测就是这么丢的）。
++
++  为什么**原地刷新**而不是每秒新打一行：模块表最多 12 条 + 抬头 + 2 个计数已经占了
++  十几行，再来 12 行会把要拍的东西顶上 80x25 的屏幕。所以用
++  `gST->ConOut->SetCursorPosition` 回到同一行覆盖（不足补空格，否则 "12" → "9" 会留下
++  尾字符）；控制台**不支持** SetCursorPosition 时降级为只打一行、静默等完。
++
++  用 `gBS->Stall`（微秒）而不是 Timer 事件：这 12 秒的行为要完全可预测、不依赖事件泵。
++  本函数只写 ConOut，不改任何协议/配置 —— 返回后启动流程照旧。
++
++  @param[in] Seconds  驻留秒数（0 = 立即返回）。
++**/
++STATIC VOID
++Op8pDiagStaySeconds (
++  IN UINTN  Seconds
++  )
++{
++  UINTN  OriginCol;
++  UINTN  OriginRow;
++  UINTN  CanOverwrite;
++  UINTN  Remaining;
++  UINTN  Out;
++  CHAR8  Line[OP8P_DIAG_LINE_SIZE];
++
++  if (Seconds == 0) {
++    return;
++  }
++  if ((gBS == NULL) || (gBS->Stall == NULL) ||
++      (gST == NULL) || (gST->ConOut == NULL) || (gST->ConOut->OutputString == NULL)) {
++    return;
++  }
++
++  CanOverwrite = 0;
++  OriginCol    = 0;
++  OriginRow    = 0;
++  if ((gST->ConOut->Mode != NULL) && (gST->ConOut->SetCursorPosition != NULL)) {
++    OriginCol    = gST->ConOut->Mode->CursorColumn;
++    OriginRow    = gST->ConOut->Mode->CursorRow;
++    CanOverwrite = 1;
++  }
++
++  for (Remaining = Seconds; Remaining > 0; Remaining--) {
++    Out = 0;
++    Out = Op8pDiagAppendText ("[OP8P:WAIT] photo in ", Line, sizeof (Line), Out);
++    Out = Op8pDiagAppendUintDec (Remaining, Line, sizeof (Line), Out);
++    Out = Op8pDiagAppendText (" s", Line, sizeof (Line), Out);
++    while (Out < 33) {
++      Line[Out++] = ' ';                      // 定宽补空格：覆盖上一秒时不留尾字符
++    }
++    Line[Out] = '\0';
++
++    if (CanOverwrite != 0) {
++      gST->ConOut->SetCursorPosition (gST->ConOut, OriginCol, OriginRow);
++      Op8pDiagWriteAscii (Line);
++      gBS->Stall (1000000);
++    } else {
++      Op8pDiagWriteAscii (Line);
++      Op8pDiagWriteAscii ("\n");
++      gBS->Stall (Seconds * 1000000);
++      return;                                 // 降级：只打一行，静默等完
++    }
++  }
++
++  Op8pDiagWriteAscii ("\n");
++}
++
 +#if defined (OP8P_DIAG_WANT_REGS)
 +/**
 +  打印 FAR / ELR / SP / ESR 原始值（**默认不编译**：接线见文件头"待核对"）。
@@ -355,7 +557,7 @@ index 0000000..02778ee
 +
 +#endif /* OP8P_DIAG_H_ */
 diff --git a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
-index 8f3cb32..0e20892 100644
+index 8f3cb32..a2f55b2 100644
 --- a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
 +++ b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
 @@ -29,6 +29,10 @@
@@ -369,18 +571,20 @@ index 8f3cb32..0e20892 100644
  #include <Protocol/PciIo.h>
  #include <Protocol/PciRootBridgeIo.h>
  #include <Protocol/PlatformBootManager.h>
-@@ -615,6 +619,10 @@ VOID HandleCapsules(VOID)
- VOID EFIAPI PlatformBootManagerAfterConsole(VOID)
- {
-   EFI_STATUS                    Status;
-+
+@@ -620,6 +624,12 @@ VOID EFIAPI PlatformBootManagerAfterConsole(VOID)
+   UINTN                         PosX;
+   UINTN                         PosY;
+ 
 +  // 0008：控制台已就绪，先把模块表打出来（这一屏是最有价值的照片）
 +  Op8pDiagDumpLoadedImages ("bds-after-console");
++  // USB 零枚举排查：两行计数 + 12 秒驻留（SimpleInit 菜单约 29 s 后会盖掉这屏）
++  Op8pDiagProbeUsbAndPci ();
++  Op8pDiagStaySeconds (12);
 +
-   EFI_GRAPHICS_OUTPUT_PROTOCOL *GraphicsOutput;
-   UINTN                         FirmwareVerLength;
-   UINTN                         PosX;
-@@ -741,4 +749,9 @@ VOID EFIAPI PlatformBootManagerWaitCallback(UINT16 TimeoutRemain)
+   FirmwareVerLength = StrLen(PcdGetPtr(PcdFirmwareVersionString));
+ 
+   //
+@@ -741,4 +751,9 @@ VOID EFIAPI PlatformBootManagerWaitCallback(UINT16 TimeoutRemain)
  
    If this function returns, BDS attempts to enter an infinite loop.
  **/
@@ -391,3 +595,13 @@ index 8f3cb32..0e20892 100644
 +  Op8pDiagDumpLoadedImages ("unable-to-boot");
 +  return;
 +}
+diff --git a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+index e9b6eda..75ab6d4 100644
+--- a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
++++ b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+@@ -92,3 +92,5 @@
+   gEfiSimpleFileSystemProtocolGuid
+   gEsrtManagementProtocolGuid
+   gPlatformBootManagerProtocolGuid
++  gEfiUsb2HcProtocolGuid
++  gEfiPciIoProtocolGuid
