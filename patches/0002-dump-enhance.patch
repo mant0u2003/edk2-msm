@@ -3,10 +3,15 @@
 #
 # 目的：在 BDS 入口把"已加载模块 + ImageBase/ImageSize"打到屏上，
 #       让一张崩溃照片同时带 BASE 与 ELR，离线就能把 ELR 反查成函数。
-# 2026-12 追加：USB/PCI 计数 + 12 秒驻留（USB 零枚举排查）。
-#   [OP8P:USB] Usb2Hc handles = N / [OP8P:PCI] PciIo handles = N
-#   [OP8P:WAIT] photo in N s（SetCursorPosition 原地刷新；不刷屏、不顶掉模块表）
-#   为什么必须驻留：SimpleInit 图形菜单约 29 s 后秒级盖掉这一屏，来不及拍。
+# 2026-12 追加：USB/PCI 轮询（USB 零枚举排查）。
+#   [OP8P:POLL] ? = locate failed (NOT zero)
+#   [OP8P:POLL] #0 USB=0 PCI=0 DB=12   ← 轮询 6 轮 × 间隔 2 秒（≈10 s）
+#   ...  [OP8P:POLL] #5 …  →  [OP8P:WAIT] poll done
+#   为什么轮询不是打一次：XhciPciEmulation 的 DEPEX 含 gEfiBdsArchProtocolGuid
+#   （BdsDxe 装），最早只能在 BdsDxe 之后派发，而 AfterConsole 一开头正卡在边界上
+#   —— 打一次分不清"一直 0"还是"晚两秒才有"。
+#   为什么轮询不再是 12 s 倒计时：6 轮 ≈10 s 既够拍（SimpleInit 菜单约 29 s 盖屏），
+#   又把"数字变不变"这个信息一起拍进去。
 #
 # meta
 #   upstream_url    : https://github.com/mant0u2003/edk2-msm
@@ -19,10 +24,11 @@
 # 适用文件（新增 1 个 / 修改 2 个）
 #   + Platform/Oneplus/sm8250/Include/Op8pDiag.h
 #   ~ Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
-#       PlatformBootManagerAfterConsole：dump + 探 USB/PCI + 驻留 12 s（最值钱的一屏）
+#       PlatformBootManagerAfterConsole：dump + 轮询 USB/PCI/DB 6 轮×2 s（最值钱的一屏）
 #       PlatformBootManagerUnableToBoot：再 dump 一次（「什么都起不来」那一屏）
 #   ~ Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
-#       [Protocols] 补 gEfiUsb2HcProtocolGuid / gEfiPciIoProtocolGuid
+#       [Protocols] 补 gEfiUsb2HcProtocolGuid / gEfiPciIoProtocolGuid /
+#       gEfiDriverBindingProtocolGuid
 #       （源码直接引用了它们；AutoGen 只为 [Protocols] 里列出的 GUID 生成定义，
 #        缺了是链接期 undefined external —— 与 CI run #29 的 error 4000 同类）
 #
@@ -36,17 +42,18 @@
 #   1) PlatformBm.c rejected → 上游改过 BDS 入口；把两处 dump 调用插到新的入口即可
 #   2) 编不过 "gEfiLoadedImageProtocolGuid undeclared" → INF 的 [Protocols] 少了这一项
 #   3) 编不过 "gST undeclared" → INF 的 [LibraryClasses] 少了 UefiBootServicesTableLib
-#   4) 链接期 "undefined reference to gEfiUsb2HcProtocolGuid / gEfiPciIoProtocolGuid" →
-#      PlatformBootManagerLib.inf 的 [Protocols] 少了那两行；正常不会发生（生成器由
-#      DIAG_PROTOCOLS + _ensure_inf_protocols + validate_inf_protocols 保证）
+#   4) 链接期 undefined reference to gEfiUsb2HcProtocolGuid / gEfiPciIoProtocolGuid /
+#      gEfiDriverBindingProtocolGuid → PlatformBootManagerLib.inf 的 [Protocols] 少了那几行；
+#      正常不会发生（生成器由 DIAG_PROTOCOLS + _ensure_inf_protocols +
+#      validate_inf_protocols 保证）
 # =============================================================================
 
 diff --git a/Platform/Oneplus/sm8250/Include/Op8pDiag.h b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
 new file mode 100644
-index 0000000..61944aa
+index 0000000..5035bb3
 --- /dev/null
 +++ b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
-@@ -0,0 +1,509 @@
+@@ -0,0 +1,523 @@
 +/** @file
 +  OP8P 模块表 dump（一加 8 Pro bring-up 诊断，patches/0002-dump-enhance.patch）。
 +
@@ -67,13 +74,18 @@ index 0000000..61944aa
 +
 +  2026-12 追加（真机 USB 零枚举之后，用来判"驱动到没到 / 控制器起没起"）：
 +  ------------------------------------------------------
-+    [OP8P:USB] Usb2Hc handles = 0      LocateHandleBuffer(gEfiUsb2HcProtocolGuid)
-+    [OP8P:PCI] PciIo handles = 0       LocateHandleBuffer(gEfiPciIoProtocolGuid)
-+    [OP8P:WAIT] photo in 12 s          12 秒驻留倒计时（同一行原地刷新）
-+  前两条是**计数**不是结论：`Usb2Hc=0` 要配合模块表里有没有 `XhciDxe` 才能分辨
++    [OP8P:POLL] ? = locate failed (NOT zero)
++    [OP8P:POLL] #0 USB=0 PCI=0 DB=12        ← 轮询 6 轮、每轮间隔 2 秒
++    ...
++    [OP8P:POLL] #5 USB=0 PCI=0 DB=12
++    [OP8P:WAIT] poll done
++  三个数是**句柄数**不是结论：`USB=0` 要配合模块表里有没有 `XhciDxe` 才能分辨
 +  "没加载"与"加载了没起来"（判读表见 docs/DEBUG.md §8.7）。
-+  第三条存在的原因：SimpleInit 图形菜单在约 29 秒后**秒级盖掉**这张屏，
-+  AfterConsole 打的字根本来不及拍 —— 所以必须自己停住 12 秒。
++  为什么是**轮询**而不是打一次：`XhciPciEmulation` 的 DEPEX 含 `gEfiBdsArchProtocolGuid`，
++  它最早只能在 BdsDxe 之后被派发，而 `AfterConsole` 一开头正卡在那个边界上 ——
++  打一次看不出"一直 0"还是"晚两秒才有"。
++  为什么轮询而不是原来那套 12 秒倒计时：SimpleInit 菜单约 29 秒盖屏，6 轮 ≈10 秒
++  既够拍、又顺带把"数字变不变"这个信息拍进去（原来只是一行不变的倒计时）。
 +
 +  为什么不用 PrintLib / DEBUG()
 +  ----------------------------
@@ -98,6 +110,7 @@ index 0000000..61944aa
 +#include <Uefi.h>
 +#include <Library/UefiBootServicesTableLib.h>
 +#include <Protocol/LoadedImage.h>
++#include <Protocol/DriverBinding.h>     // gEfiDriverBindingProtocolGuid（DB= 装了几个 DriverBinding）
 +#include <Protocol/PciIo.h>             // gEfiPciIoProtocolGuid（数量 = PCI 枚举是否发生）
 +#include <Protocol/Usb2HostController.h> // gEfiUsb2HcProtocolGuid（数量 = 主机控制器有没有被产出）
 +
@@ -371,149 +384,157 @@ index 0000000..61944aa
 +}
 +
 +/**
-+  统计并打印"某个协议当前有多少句柄"（`LocateHandleBuffer(ByProtocol)`）。
++  统计某个协议当前有多少句柄（`LocateHandleBuffer(ByProtocol)`），**不打印**。
 +
-+  输出一行：
-+    [OP8P:USB] Usb2Hc handles = 1
-+    [OP8P:PCI] PciIo handles = 3
-+  **查询失败要写成 `= 0 (locate failed)`，不能和"真的是 0 个句柄"混成一个数字** ——
-+  否则"XhciDxe 没起来"和"这次查询本身写错了"分不开。
-+
-+  @param[in] Tag           抬头：`USB` / `PCI`。
-+  @param[in] Name          协议短名：`Usb2Hc` / `PciIo`。
-+  @param[in] ProtocolGuid  协议 GUID。
-+  @return 句柄数（查询失败返回 0）。
++  @param[in]  ProtocolGuid  协议 GUID。
++  @param[out] Ok            TRUE = 查询成功；FALSE = 查询本身失败（此时返回 0，但**不是**"0 个句柄"）。
++  @return 句柄数（Ok 为 FALSE 时返回 0）。
 +**/
 +STATIC UINTN
-+Op8pDiagCountHandles (
-+  IN CONST CHAR8  *Tag,
-+  IN CONST CHAR8  *Name,
-+  IN EFI_GUID     *ProtocolGuid
++Op8pDiagCountHandlesQuiet (
++  IN EFI_GUID  *ProtocolGuid,
++  OUT BOOLEAN  *Ok
 +  )
 +{
 +  EFI_STATUS  Status;
 +  EFI_HANDLE  *Handles;
 +  UINTN       HandleCount;
-+  UINTN       Out;
-+  CHAR8       Line[OP8P_DIAG_LINE_SIZE];
 +
 +  Handles     = NULL;
 +  HandleCount = 0;
++  *Ok         = FALSE;
 +
-+  if ((gBS == NULL) || (gBS->LocateHandleBuffer == NULL) || (gBS->FreePool == NULL)) {
-+    Status = EFI_NOT_AVAILABLE_YET;
-+  } else {
++  if ((gBS != NULL) && (gBS->LocateHandleBuffer != NULL) && (gBS->FreePool != NULL)) {
 +    Status = gBS->LocateHandleBuffer (ByProtocol, ProtocolGuid, NULL, &HandleCount, &Handles);
++    if (!EFI_ERROR (Status)) {
++      *Ok = TRUE;
++    }
++    if (Handles != NULL) {
++      gBS->FreePool (Handles);
++    }
 +  }
 +
-+  Out  = 0;
-+  Out  = Op8pDiagAppendText ("[OP8P:", Line, sizeof (Line), Out);
-+  Out  = Op8pDiagAppendText (Tag, Line, sizeof (Line), Out);
-+  Out  = Op8pDiagAppendText ("] ", Line, sizeof (Line), Out);
-+  Out  = Op8pDiagAppendText (Name, Line, sizeof (Line), Out);
-+  Out  = Op8pDiagAppendText (" handles = ", Line, sizeof (Line), Out);
-+  if (EFI_ERROR (Status)) {
++  if (!(*Ok)) {
 +    HandleCount = 0;
-+    Out         = Op8pDiagAppendUintDec (0, Line, sizeof (Line), Out);
-+    Out         = Op8pDiagAppendText (" (locate failed)", Line, sizeof (Line), Out);
-+  } else {
-+    Out = Op8pDiagAppendUintDec (HandleCount, Line, sizeof (Line), Out);
-+  }
-+  Out       = Op8pDiagAppendText ("\n", Line, sizeof (Line), Out);
-+  Line[Out] = '\0';
-+
-+  Op8pDiagWriteAscii (Line);
-+
-+  if (!EFI_ERROR (Status) && (Handles != NULL)) {
-+    gBS->FreePool (Handles);
 +  }
 +  return HandleCount;
 +}
 +
 +/**
-+  探 USB 主机控制器 / PCI IO 两个计数（各打一行 `[OP8P:USB]` / `[OP8P:PCI]`）。
++  打印一轮轮询结果：`[OP8P:POLL] #0 USB=0 PCI=0 DB=12`。
 +
-+  判读（完整表见 docs/DEBUG.md §8.7）：
-+    - `Usb2Hc handles >= 1` → XhciDxe 起来了并产出了主机控制器；
-+    - `Usb2Hc == 0` 且模块表里**有** `XhciDxe` → 驱动加载了但没绑定/没起来；
-+    - `Usb2Hc == 0` 且模块表里**没有** `XhciDxe` → 驱动压根没被加载（打包/depex）；
-+    - `PciIo >= 1` → 至少发生过一次 PCI 枚举；`PciIo == 0` → 连总线都没扫过。
++  失败的那一项打成 `?`（图例行已说明 `? = locate failed (NOT zero)`）——
++  **"? 与 0 不是一回事**：`?` = 这次 LocateHandleBuffer 自己失败，0 = 查询成功但没有句柄。
++
++  @param[in] Round     轮次（0 起）。
++  @param[in] UsbCount  Usb2Hc 句柄数。
++  @param[in] UsbOk     该轮查询是否成功。
++  @param[in] PciCount  PciIo 句柄数。
++  @param[in] PciOk     该轮查询是否成功。
++  @param[in] DbCount   DriverBinding 句柄数。
++  @param[in] DbOk      该轮查询是否成功。
 +**/
 +STATIC VOID
-+Op8pDiagProbeUsbAndPci (VOID)
++Op8pDiagPrintPollRound (
++  IN UINTN    Round,
++  IN UINTN    UsbCount,
++  IN BOOLEAN  UsbOk,
++  IN UINTN    PciCount,
++  IN BOOLEAN  PciOk,
++  IN UINTN    DbCount,
++  IN BOOLEAN  DbOk
++  )
 +{
-+  Op8pDiagCountHandles ("USB", "Usb2Hc", &gEfiUsb2HcProtocolGuid);
-+  Op8pDiagCountHandles ("PCI", "PciIo", &gEfiPciIoProtocolGuid);
++  CHAR8  Line[OP8P_DIAG_LINE_SIZE];
++  UINTN  Out;
++
++  Out = 0;
++  Out = Op8pDiagAppendText ("[OP8P:POLL] #", Line, sizeof (Line), Out);
++  Out = Op8pDiagAppendUintDec (Round, Line, sizeof (Line), Out);
++
++  Out = Op8pDiagAppendText (" USB=", Line, sizeof (Line), Out);
++  if (UsbOk != FALSE) {
++    Out = Op8pDiagAppendUintDec (UsbCount, Line, sizeof (Line), Out);
++  } else {
++    Out = Op8pDiagAppendText ("?", Line, sizeof (Line), Out);
++  }
++
++  Out = Op8pDiagAppendText (" PCI=", Line, sizeof (Line), Out);
++  if (PciOk != FALSE) {
++    Out = Op8pDiagAppendUintDec (PciCount, Line, sizeof (Line), Out);
++  } else {
++    Out = Op8pDiagAppendText ("?", Line, sizeof (Line), Out);
++  }
++
++  Out = Op8pDiagAppendText (" DB=", Line, sizeof (Line), Out);
++  if (DbOk != FALSE) {
++    Out = Op8pDiagAppendUintDec (DbCount, Line, sizeof (Line), Out);
++  } else {
++    Out = Op8pDiagAppendText ("?", Line, sizeof (Line), Out);
++  }
++
++  Out       = Op8pDiagAppendText ("\n", Line, sizeof (Line), Out);
++  Line[Out] = '\0';
++
++  Op8pDiagWriteAscii (Line);
 +}
 +
 +/**
-+  原地驻留 `Seconds` 秒，每秒刷新一行倒计时，给用户时间拍照。
++  轮询打印 USB2 HC / PciIo / DriverBinding 的句柄数（每轮一行，轮间隔 `IntervalUs` 微秒）。
 +
-+  为什么必须有这段驻留：SimpleInit 的图形菜单大约 29 秒后出现并**秒级**盖掉这段屏，
-+  上面刚打的模块表与 USB/PCI 计数来不及拍（12-16 实测就是这么丢的）。
++  **为什么从"打一次"改成"轮询"**（2026-12 diag2 真机实测之后）：
++  diag2 上 `AfterConsole` 一开头只打了一次，拿到的是
++    `[OP8P:USB] Usb2Hc handles = 0 (locate failed)` / `[OP8P:PCI] PciIo handles = 0 (locate failed)`。
++  这**不能**推出"永远没有"：离线解开 `XhciPciEmulation` 的 DEPEX，里面含
++  `gEfiBdsArchProtocolGuid`（由 BdsDxe 安装）—— 它最早只能在 **BdsDxe 之后**才被派发，
++  而 `AfterConsole` 一开头正卡在那个边界上。所以 PciIo / Usb2Hc 可能"过两秒才有"。
++  轮询 6 次、每次间隔 2 秒（覆盖约 10 秒）就能看出数字是"一直 0"还是"后来变出来"。
 +
-+  为什么**原地刷新**而不是每秒新打一行：模块表最多 12 条 + 抬头 + 2 个计数已经占了
-+  十几行，再来 12 行会把要拍的东西顶上 80x25 的屏幕。所以用
-+  `gST->ConOut->SetCursorPosition` 回到同一行覆盖（不足补空格，否则 "12" → "9" 会留下
-+  尾字符）；控制台**不支持** SetCursorPosition 时降级为只打一行、静默等完。
++  输出（每轮一行，便于录像逐帧读演进；不再用 SetCursorPosition 覆盖）：
++    [OP8P:POLL] ? = locate failed (NOT zero)
++    [OP8P:POLL] #0 USB=0 PCI=0 DB=12
++    ...
++    [OP8P:POLL] #5 USB=0 PCI=0 DB=12
++    [OP8P:WAIT] poll done
 +
-+  用 `gBS->Stall`（微秒）而不是 Timer 事件：这 12 秒的行为要完全可预测、不依赖事件泵。
-+  本函数只写 ConOut，不改任何协议/配置 —— 返回后启动流程照旧。
++  用 `gBS->Stall`（微秒）逐轮推进，不用 Timer 事件：这 10 秒的行为要可预测。
++  本函数只写 ConOut、只查询协议，不改任何配置 —— 返回后启动流程照旧。
 +
-+  @param[in] Seconds  驻留秒数（0 = 立即返回）。
++  @param[in] Rounds      轮次（6 = 覆盖约 10 秒）。
++  @param[in] IntervalUs  每轮之后停多久（微秒；2000000 = 2 秒）。
 +**/
 +STATIC VOID
-+Op8pDiagStaySeconds (
-+  IN UINTN  Seconds
++Op8pDiagPollHandles (
++  IN UINTN  Rounds,
++  IN UINTN  IntervalUs
 +  )
 +{
-+  UINTN  OriginCol;
-+  UINTN  OriginRow;
-+  UINTN  CanOverwrite;
-+  UINTN  Remaining;
-+  UINTN  Out;
-+  CHAR8  Line[OP8P_DIAG_LINE_SIZE];
++  UINTN    Round;
++  UINTN    UsbCount;
++  UINTN    PciCount;
++  UINTN    DbCount;
++  BOOLEAN  UsbOk;
++  BOOLEAN  PciOk;
++  BOOLEAN  DbOk;
 +
-+  if (Seconds == 0) {
-+    return;
-+  }
-+  if ((gBS == NULL) || (gBS->Stall == NULL) ||
-+      (gST == NULL) || (gST->ConOut == NULL) || (gST->ConOut->OutputString == NULL)) {
++  if ((gBS == NULL) || (gBS->Stall == NULL)) {
 +    return;
 +  }
 +
-+  CanOverwrite = 0;
-+  OriginCol    = 0;
-+  OriginRow    = 0;
-+  if ((gST->ConOut->Mode != NULL) && (gST->ConOut->SetCursorPosition != NULL)) {
-+    OriginCol    = gST->ConOut->Mode->CursorColumn;
-+    OriginRow    = gST->ConOut->Mode->CursorRow;
-+    CanOverwrite = 1;
++  Op8pDiagWriteAscii ("[OP8P:POLL] ? = locate failed (NOT zero)\n");
++
++  for (Round = 0; Round < Rounds; Round++) {
++    UsbOk    = FALSE;
++    PciOk    = FALSE;
++    DbOk     = FALSE;
++    UsbCount = Op8pDiagCountHandlesQuiet (&gEfiUsb2HcProtocolGuid, &UsbOk);
++    PciCount = Op8pDiagCountHandlesQuiet (&gEfiPciIoProtocolGuid, &PciOk);
++    DbCount  = Op8pDiagCountHandlesQuiet (&gEfiDriverBindingProtocolGuid, &DbOk);
++    Op8pDiagPrintPollRound (Round, UsbCount, UsbOk, PciCount, PciOk, DbCount, DbOk);
++    gBS->Stall (IntervalUs);
 +  }
 +
-+  for (Remaining = Seconds; Remaining > 0; Remaining--) {
-+    Out = 0;
-+    Out = Op8pDiagAppendText ("[OP8P:WAIT] photo in ", Line, sizeof (Line), Out);
-+    Out = Op8pDiagAppendUintDec (Remaining, Line, sizeof (Line), Out);
-+    Out = Op8pDiagAppendText (" s", Line, sizeof (Line), Out);
-+    while (Out < 33) {
-+      Line[Out++] = ' ';                      // 定宽补空格：覆盖上一秒时不留尾字符
-+    }
-+    Line[Out] = '\0';
-+
-+    if (CanOverwrite != 0) {
-+      gST->ConOut->SetCursorPosition (gST->ConOut, OriginCol, OriginRow);
-+      Op8pDiagWriteAscii (Line);
-+      gBS->Stall (1000000);
-+    } else {
-+      Op8pDiagWriteAscii (Line);
-+      Op8pDiagWriteAscii ("\n");
-+      gBS->Stall (Seconds * 1000000);
-+      return;                                 // 降级：只打一行，静默等完
-+    }
-+  }
-+
-+  Op8pDiagWriteAscii ("\n");
++  Op8pDiagWriteAscii ("[OP8P:WAIT] poll done\n");
 +}
 +
 +#if defined (OP8P_DIAG_WANT_REGS)
@@ -557,7 +578,7 @@ index 0000000..61944aa
 +
 +#endif /* OP8P_DIAG_H_ */
 diff --git a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
-index 8f3cb32..a2f55b2 100644
+index 8f3cb32..670c252 100644
 --- a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
 +++ b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
 @@ -29,6 +29,10 @@
@@ -577,9 +598,9 @@ index 8f3cb32..a2f55b2 100644
  
 +  // 0008：控制台已就绪，先把模块表打出来（这一屏是最有价值的照片）
 +  Op8pDiagDumpLoadedImages ("bds-after-console");
-+  // USB 零枚举排查：两行计数 + 12 秒驻留（SimpleInit 菜单约 29 s 后会盖掉这屏）
-+  Op8pDiagProbeUsbAndPci ();
-+  Op8pDiagStaySeconds (12);
++  // USB 零枚举排查：轮询 6 轮 × 2 秒（≈10 s，兼作拍照窗口；
++  // XhciPciEmulation 的 DEPEX 含 BdsArch，最早只能在 BdsDxe 之后被派发）
++  Op8pDiagPollHandles (6, 2000000);
 +
    FirmwareVerLength = StrLen(PcdGetPtr(PcdFirmwareVersionString));
  
@@ -596,12 +617,13 @@ index 8f3cb32..a2f55b2 100644
 +  return;
 +}
 diff --git a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
-index e9b6eda..75ab6d4 100644
+index e9b6eda..f7a95d9 100644
 --- a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
 +++ b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
-@@ -92,3 +92,5 @@
+@@ -92,3 +92,6 @@
    gEfiSimpleFileSystemProtocolGuid
    gEsrtManagementProtocolGuid
    gPlatformBootManagerProtocolGuid
 +  gEfiUsb2HcProtocolGuid
 +  gEfiPciIoProtocolGuid
++  gEfiDriverBindingProtocolGuid
