@@ -3,15 +3,14 @@
 #
 # 目的：在 BDS 入口把"已加载模块 + ImageBase/ImageSize"打到屏上，
 #       让一张崩溃照片同时带 BASE 与 ELR，离线就能把 ELR 反查成函数。
-# 2026-12 追加：USB/PCI 轮询（USB 零枚举排查）。
-#   [OP8P:POLL] ? = locate failed (NOT zero)
-#   [OP8P:POLL] #0 USB=0 PCI=0 DB=12   ← 轮询 6 轮 × 间隔 2 秒（≈10 s）
-#   ...  [OP8P:POLL] #5 …  →  [OP8P:WAIT] poll done
-#   为什么轮询不是打一次：XhciPciEmulation 的 DEPEX 含 gEfiBdsArchProtocolGuid
-#   （BdsDxe 装），最早只能在 BdsDxe 之后派发，而 AfterConsole 一开头正卡在边界上
-#   —— 打一次分不清"一直 0"还是"晚两秒才有"。
-#   为什么轮询不再是 12 s 倒计时：6 轮 ≈10 s 既够拍（SimpleInit 菜单约 29 s 盖屏），
-#   又把"数字变不变"这个信息一起拍进去。
+# 2026-12 追加：USB/PCI/DriverBinding 的**定时事件探针**（USB 零枚举排查）。
+#   [OP8P:POLL] ? = locate failed (NOT zero)      图例，只打一次
+#   [OP8P:TPOLL] #1 USB=? PCI=? DB=20             EVT_TIMER 回调，每 2 s 一轮，共 15 轮
+#   ...  [OP8P:TPOLL] done (15 rounds)            到 15 轮就 SetTimer(TimerCancel)
+#   为什么是定时事件而不是 gBS->Stall 忙等：diag3 忙等 6 轮 10 s 的数字
+#   （USB=? PCI=? DB=20）一个都没动 —— 忙等挡住 DXE 派发；而 XhciPciEmulation 的
+#   DEPEX 含 gEfiBdsArchProtocolGuid，要 BdsDxe 之后才派。定时事件非阻塞：
+#   AfterConsole 立刻返回，探针跨过菜单、跨到 Shell 前，看时间轴上派发有没有推进。
 #
 # meta
 #   upstream_url    : https://github.com/mant0u2003/edk2-msm
@@ -24,7 +23,7 @@
 # 适用文件（新增 1 个 / 修改 2 个）
 #   + Platform/Oneplus/sm8250/Include/Op8pDiag.h
 #   ~ Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
-#       PlatformBootManagerAfterConsole：dump + 轮询 USB/PCI/DB 6 轮×2 s（最值钱的一屏）
+#       PlatformBootManagerAfterConsole：dump + 启动定时探针（每 2 s 一行 × 15 轮，非阻塞）
 #       PlatformBootManagerUnableToBoot：再 dump 一次（「什么都起不来」那一屏）
 #   ~ Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
 #       [Protocols] 补 gEfiUsb2HcProtocolGuid / gEfiPciIoProtocolGuid /
@@ -50,10 +49,10 @@
 
 diff --git a/Platform/Oneplus/sm8250/Include/Op8pDiag.h b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
 new file mode 100644
-index 0000000..5035bb3
+index 0000000..b6cc7d8
 --- /dev/null
 +++ b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
-@@ -0,0 +1,523 @@
+@@ -0,0 +1,587 @@
 +/** @file
 +  OP8P 模块表 dump（一加 8 Pro bring-up 诊断，patches/0002-dump-enhance.patch）。
 +
@@ -74,18 +73,27 @@ index 0000000..5035bb3
 +
 +  2026-12 追加（真机 USB 零枚举之后，用来判"驱动到没到 / 控制器起没起"）：
 +  ------------------------------------------------------
-+    [OP8P:POLL] ? = locate failed (NOT zero)
-+    [OP8P:POLL] #0 USB=0 PCI=0 DB=12        ← 轮询 6 轮、每轮间隔 2 秒
++    [OP8P:POLL] ? = locate failed (NOT zero)        图例，只打一次
++    [OP8P:TPOLL] #1 USB=? PCI=? DB=20              定时事件回调，每 2 秒一轮，共 15 轮
++    [OP8P:TPOLL] #2 USB=? PCI=? DB=20
 +    ...
-+    [OP8P:POLL] #5 USB=0 PCI=0 DB=12
-+    [OP8P:WAIT] poll done
++    [OP8P:TPOLL] done (15 rounds)                   TimerCancel 之前收尾
 +  三个数是**句柄数**不是结论：`USB=0` 要配合模块表里有没有 `XhciDxe` 才能分辨
 +  "没加载"与"加载了没起来"（判读表见 docs/DEBUG.md §8.7）。
-+  为什么是**轮询**而不是打一次：`XhciPciEmulation` 的 DEPEX 含 `gEfiBdsArchProtocolGuid`，
-+  它最早只能在 BdsDxe 之后被派发，而 `AfterConsole` 一开头正卡在那个边界上 ——
-+  打一次看不出"一直 0"还是"晚两秒才有"。
-+  为什么轮询而不是原来那套 12 秒倒计时：SimpleInit 菜单约 29 秒盖屏，6 轮 ≈10 秒
-+  既够拍、又顺带把"数字变不变"这个信息拍进去（原来只是一行不变的倒计时）。
++
++  **为什么是 EFI 定时事件，不是 gBS->Stall 忙等（diag3 真机实测逼出来的）**
++  -------------------------------------------------------------------------
++  上一版是 `gBS->Stall(2000000)` × 6 轮。diag3 的 6 轮读数是
++    `#0..#5 全是 USB=? PCI=? DB=20`（**10 秒内一个数字都没动**）。
++  也就是说 `Stall` 忙等期间 DXE 的派发没继续推进：`XhciPciEmulation` 的 DEPEX 含
++  `gEfiBdsArchProtocolGuid`（BdsDxe 装），它要等 BdsDxe 起来之后才会被派 ——
++  而 `AfterConsole` 里的忙等**挡住了那个"之后"**，再等 10 秒也看不到变化。
++  所以改成 `CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL)` + `SetTimer (TimerPeriodic)`
++  的**非阻塞**定时探针：AfterConsole 立刻返回、BDS 继续跑，探针跨过菜单、跨到
++  Shell 之前，每 2 秒打一行，共 15 轮（≈30 秒）——**跨过时间轴看派发有没有推进**。
++
++  屏幕行数：1 图例 + 15 行 TPOLL + 模块表（最多 12 + 1 抬头）≈ 29 行 > 25 行 ⇒
++  后几轮会把最早几行模块表顶出屏。要同时看模块表就取前 ~10 秒的帧（录像可回看）。
 +
 +  为什么不用 PrintLib / DEBUG()
 +  ----------------------------
@@ -123,6 +131,19 @@ index 0000000..5035bb3
 +/// 单行 ASCII 缓冲
 +///
 +#define OP8P_DIAG_LINE_SIZE  80
++
++///
++/// 定时探针：周期 2 秒（UEFI 定时器单位是 100 ns ⇒ 2 s = 20,000,000），共 15 轮 ≈ 30 秒。
++/// 15 轮是为了**跨过** SimpleInit 菜单、跨到 Shell 前，看派发有没有被推进。
++///
++#define OP8P_POLL_INTERVAL  20000000
++#define OP8P_POLL_ROUNDS    15
++
++///
++/// 定时探针的静态状态（本头文件只被 PlatformBm.c 一个 TU 包含，所以 STATIC 安全）
++///
++STATIC EFI_EVENT  gOp8pPollTimer = NULL;
++STATIC UINTN      gOp8pPollCount = 0;
 +
 +/**
 +  把字面量追加到 Out（不写结尾 NUL）。
@@ -421,7 +442,7 @@ index 0000000..5035bb3
 +}
 +
 +/**
-+  打印一轮轮询结果：`[OP8P:POLL] #0 USB=0 PCI=0 DB=12`。
++  打印一轮定时探针的结果：`[OP8P:TPOLL] #1 USB=0 PCI=0 DB=20`（轮次从 1 起）。
 +
 +  失败的那一项打成 `?`（图例行已说明 `? = locate failed (NOT zero)`）——
 +  **"? 与 0 不是一回事**：`?` = 这次 LocateHandleBuffer 自己失败，0 = 查询成功但没有句柄。
@@ -449,7 +470,7 @@ index 0000000..5035bb3
 +  UINTN  Out;
 +
 +  Out = 0;
-+  Out = Op8pDiagAppendText ("[OP8P:POLL] #", Line, sizeof (Line), Out);
++  Out = Op8pDiagAppendText ("[OP8P:TPOLL] #", Line, sizeof (Line), Out);
 +  Out = Op8pDiagAppendUintDec (Round, Line, sizeof (Line), Out);
 +
 +  Out = Op8pDiagAppendText (" USB=", Line, sizeof (Line), Out);
@@ -480,36 +501,32 @@ index 0000000..5035bb3
 +}
 +
 +/**
-+  轮询打印 USB2 HC / PciIo / DriverBinding 的句柄数（每轮一行，轮间隔 `IntervalUs` 微秒）。
++  定时探针回调（`EVT_TIMER | EVT_NOTIFY_SIGNAL`，TPL_CALLBACK）：每 2 秒打一行。
 +
-+  **为什么从"打一次"改成"轮询"**（2026-12 diag2 真机实测之后）：
-+  diag2 上 `AfterConsole` 一开头只打了一次，拿到的是
-+    `[OP8P:USB] Usb2Hc handles = 0 (locate failed)` / `[OP8P:PCI] PciIo handles = 0 (locate failed)`。
-+  这**不能**推出"永远没有"：离线解开 `XhciPciEmulation` 的 DEPEX，里面含
-+  `gEfiBdsArchProtocolGuid`（由 BdsDxe 安装）—— 它最早只能在 **BdsDxe 之后**才被派发，
-+  而 `AfterConsole` 一开头正卡在那个边界上。所以 PciIo / Usb2Hc 可能"过两秒才有"。
-+  轮询 6 次、每次间隔 2 秒（覆盖约 10 秒）就能看出数字是"一直 0"还是"后来变出来"。
++  **为什么用定时事件而不是 `gBS->Stall` 忙等**（diag3 真机实测逼出来的）：
++  diag3 在 AfterConsole 里 `Stall(2000000)` × 6 轮，读数 `#0..#5` **全是**
++  `USB=? PCI=? DB=20` —— 10 秒里一个数字都没动。说明忙等期间 DXE 的派发没继续：
++  `XhciPciEmulation` 的 DEPEX 含 `gEfiBdsArchProtocolGuid`（BdsDxe 装），要等 BdsDxe
++  之后才被派，而 `AfterConsole` 里的忙等正好**挡住了那个"之后"**。
++  改成定时事件后 AfterConsole 立刻返回、BDS 继续跑，探针跨过菜单跨到 Shell 前，
++  每 2 秒一行共 15 轮（≈30 秒），看的是**时间轴上派发有没有推进**。
 +
-+  输出（每轮一行，便于录像逐帧读演进；不再用 SetCursorPosition 覆盖）：
-+    [OP8P:POLL] ? = locate failed (NOT zero)
-+    [OP8P:POLL] #0 USB=0 PCI=0 DB=12
-+    ...
-+    [OP8P:POLL] #5 USB=0 PCI=0 DB=12
-+    [OP8P:WAIT] poll done
++  到了 `OP8P_POLL_ROUNDS` 轮就打一行 `[OP8P:TPOLL] done (15 rounds)` 并
++  `SetTimer(Event, TimerCancel, 0)` —— **不 CloseEvent、不在回调里释放**（回调跑在
++  TPL_CALLBACK，析构留给进程退出；探针只需"不再响"）。
 +
-+  用 `gBS->Stall`（微秒）逐轮推进，不用 Timer 事件：这 10 秒的行为要可预测。
-+  本函数只写 ConOut、只查询协议，不改任何配置 —— 返回后启动流程照旧。
++  注意：定时器回调里只做只读查询 + 写屏（`LocateHandleBuffer` / `OutputString` 都在
++  TPL_CALLBACK 允许范围内），不改任何配置，也不分配需要释放的长期资源。
 +
-+  @param[in] Rounds      轮次（6 = 覆盖约 10 秒）。
-+  @param[in] IntervalUs  每轮之后停多久（微秒；2000000 = 2 秒）。
++  @param[in] Event   触发的事件（就是 gOp8pPollTimer）。
++  @param[in] Context 未使用（创建时传 NULL）。
 +**/
-+STATIC VOID
-+Op8pDiagPollHandles (
-+  IN UINTN  Rounds,
-+  IN UINTN  IntervalUs
++STATIC VOID EFIAPI
++Op8pPollNotify (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
 +  )
 +{
-+  UINTN    Round;
 +  UINTN    UsbCount;
 +  UINTN    PciCount;
 +  UINTN    DbCount;
@@ -517,24 +534,70 @@ index 0000000..5035bb3
 +  BOOLEAN  PciOk;
 +  BOOLEAN  DbOk;
 +
-+  if ((gBS == NULL) || (gBS->Stall == NULL)) {
++  (VOID)Context;
++
++  gOp8pPollCount++;
++  UsbOk    = FALSE;
++  PciOk    = FALSE;
++  DbOk     = FALSE;
++  UsbCount = Op8pDiagCountHandlesQuiet (&gEfiUsb2HcProtocolGuid, &UsbOk);
++  PciCount = Op8pDiagCountHandlesQuiet (&gEfiPciIoProtocolGuid, &PciOk);
++  DbCount  = Op8pDiagCountHandlesQuiet (&gEfiDriverBindingProtocolGuid, &DbOk);
++
++  Op8pDiagPrintPollRound (gOp8pPollCount, UsbCount, UsbOk, PciCount, PciOk, DbCount, DbOk);
++
++  if (gOp8pPollCount >= OP8P_POLL_ROUNDS) {
++    Op8pDiagWriteAscii ("[OP8P:TPOLL] done (15 rounds)\n");
++    if ((gBS != NULL) && (gBS->SetTimer != NULL)) {
++      gBS->SetTimer (Event, TimerCancel, 0);
++    }
++  }
++}
++
++/**
++  启动定时探针（**非阻塞**：设完就返回，让 BDS 继续跑）。
++
++  做的事：打一次图例 → `CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK)` →
++  `SetTimer (TimerPeriodic, OP8P_POLL_INTERVAL)`（2 秒）。
++  失败都**如实打出来**（`[OP8P:POLL] timer setup failed`），不静默 —— 否则屏上没有
++  TPOLL 行时，分不清"定时器建不起来"和"派发没推进"。
++
++  幂等：已经建过 timer 就直接返回（重复调 AfterConsole 不会越建越多）。
++**/
++STATIC VOID
++Op8pDiagStartPollTimer (VOID)
++{
++  EFI_STATUS  Status;
++
++  if (gOp8pPollTimer != NULL) {
 +    return;
 +  }
 +
++  // 图例只打一次：`?` 与 `0` 不是一回事（? = LocateHandleBuffer 自己失败）
 +  Op8pDiagWriteAscii ("[OP8P:POLL] ? = locate failed (NOT zero)\n");
 +
-+  for (Round = 0; Round < Rounds; Round++) {
-+    UsbOk    = FALSE;
-+    PciOk    = FALSE;
-+    DbOk     = FALSE;
-+    UsbCount = Op8pDiagCountHandlesQuiet (&gEfiUsb2HcProtocolGuid, &UsbOk);
-+    PciCount = Op8pDiagCountHandlesQuiet (&gEfiPciIoProtocolGuid, &PciOk);
-+    DbCount  = Op8pDiagCountHandlesQuiet (&gEfiDriverBindingProtocolGuid, &DbOk);
-+    Op8pDiagPrintPollRound (Round, UsbCount, UsbOk, PciCount, PciOk, DbCount, DbOk);
-+    gBS->Stall (IntervalUs);
++  if ((gBS == NULL) || (gBS->CreateEvent == NULL) || (gBS->SetTimer == NULL)) {
++    Op8pDiagWriteAscii ("[OP8P:POLL] timer setup failed (gBS not ready)\n");
++    return;
 +  }
 +
-+  Op8pDiagWriteAscii ("[OP8P:WAIT] poll done\n");
++  Status = gBS->CreateEvent (
++                   EVT_TIMER | EVT_NOTIFY_SIGNAL,
++                   TPL_CALLBACK,
++                   Op8pPollNotify,
++                   NULL,
++                   &gOp8pPollTimer
++                   );
++  if (EFI_ERROR (Status) || (gOp8pPollTimer == NULL)) {
++    gOp8pPollTimer = NULL;
++    Op8pDiagWriteAscii ("[OP8P:POLL] timer setup failed (CreateEvent)\n");
++    return;
++  }
++
++  Status = gBS->SetTimer (gOp8pPollTimer, TimerPeriodic, OP8P_POLL_INTERVAL);
++  if (EFI_ERROR (Status)) {
++    Op8pDiagWriteAscii ("[OP8P:POLL] timer setup failed (SetTimer)\n");
++  }
 +}
 +
 +#if defined (OP8P_DIAG_WANT_REGS)
@@ -578,7 +641,7 @@ index 0000000..5035bb3
 +
 +#endif /* OP8P_DIAG_H_ */
 diff --git a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
-index 8f3cb32..670c252 100644
+index 8f3cb32..65a70ad 100644
 --- a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
 +++ b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
 @@ -29,6 +29,10 @@
@@ -598,9 +661,9 @@ index 8f3cb32..670c252 100644
  
 +  // 0008：控制台已就绪，先把模块表打出来（这一屏是最有价值的照片）
 +  Op8pDiagDumpLoadedImages ("bds-after-console");
-+  // USB 零枚举排查：轮询 6 轮 × 2 秒（≈10 s，兼作拍照窗口；
-+  // XhciPciEmulation 的 DEPEX 含 BdsArch，最早只能在 BdsDxe 之后被派发）
-+  Op8pDiagPollHandles (6, 2000000);
++  // USB 零枚举排查：非阻塞定时探针（每 2 s 一行 × 15 轮 ≈ 30 s）。
++  // 不用 gBS->Stall 忙等：忙等期间 DXE 派发不推进（diag3 实测 10 s 数字不动）。
++  Op8pDiagStartPollTimer ();
 +
    FirmwareVerLength = StrLen(PcdGetPtr(PcdFirmwareVersionString));
  
