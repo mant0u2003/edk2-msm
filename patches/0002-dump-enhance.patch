@@ -6,6 +6,12 @@
 # 2026-12 追加：USB/PCI/DriverBinding 的**定时事件探针**（USB 零枚举排查）。
 #   [OP8P:POLL] ? = locate failed (NOT zero)      图例，只打一次
 #   [OP8P:TPOLL] #1 USB=? PCI=? DB=20             EVT_TIMER 回调，每 2 s 一轮，共 15 轮
+#   [OP8P:TPOLL] #1 USB=? PCI=? DB=20 UC=? SDT=? PI=? CI=? SM=
+#                                                   diag6：同一行末尾追加 5 个协议句柄数探针
+#                                                   UC=USB Config（UsbConfigDxe 安装，XhciPciEmulation
+#                                                   Supported() 靠它匹配）；SDT=AcpiSdt（AcpiTableDxe）；
+#                                                   PI=PlatformInfo；CI=ChipInfo；SM=SMEM
+#                                                   （后四个 = UsbConfigDxe depex 的四个依赖）
 #   ...  [OP8P:TPOLL] done (15 rounds)            到 15 轮就 SetTimer(TimerCancel)
 #   为什么是定时事件而不是 gBS->Stall 忙等：diag3 忙等 6 轮 10 s 的数字
 #   （USB=? PCI=? DB=20）一个都没动 —— 忙等挡住 DXE 派发；而 XhciPciEmulation 的
@@ -49,10 +55,10 @@
 
 diff --git a/Platform/Oneplus/sm8250/Include/Op8pDiag.h b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
 new file mode 100644
-index 0000000..b6cc7d8
+index 0000000..2c5e027
 --- /dev/null
 +++ b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,713 @@
 +/** @file
 +  OP8P 模块表 dump（一加 8 Pro bring-up 诊断，patches/0002-dump-enhance.patch）。
 +
@@ -80,6 +86,31 @@ index 0000000..b6cc7d8
 +    [OP8P:TPOLL] done (15 rounds)                   TimerCancel 之前收尾
 +  三个数是**句柄数**不是结论：`USB=0` 要配合模块表里有没有 `XhciDxe` 才能分辨
 +  "没加载"与"加载了没起来"（判读表见 docs/DEBUG.md §8.7）。
++
++  2026-12 diag6 追加（APRIORI 绕过 DEPEX 的发现之后，用来验证「UsbConfigDxe 抢跑」假设）：
++  ------------------------------------------------------
++    [OP8P:TPOLL] #1 USB=? PCI=? DB=20 UC=? SDT=? PI=? CI=? SM=?
++  在原 USB / PCI / DB 三个句柄数**同一行末尾**追加 5 个协议句柄数的探针：
++    UC  = Qualcomm USB Config Protocol（e722b03f-…）：UsbConfigDxe 安装，
++          XhciPciEmulation 的 Supported() 靠它匹配（没有它就不会产出 PciIo）
++    SDT = gEfiAcpiSdtProtocolGuid（eb97088e-…）：AcpiTableDxe 安装，UsbConfigDxe depex 依赖之一
++    PI  = gEfiPlatformInfoProtocolGuid（157a5c45-…）：PlatformInfoDxeDriver 安装，同上 depex 依赖
++    CI  = gEfiChipInfoProtocolGuid（b0760469-…）：ChipInfo 安装，同上 depex 依赖
++    SM  = gQcomSMEMProtocolGuid（f4e5c7d0-…）：SmemDxe 安装，同上 depex 依赖
++  **为什么要看这 5 个数（diag5 == diag4 逼出来的）**：
++    FVMAIN 的 APRIORI 文件（gAprioriGuid=fc510ee7-…）里有 63 个 GUID，其中
++    BdsDxe=#48、UsbPwrCtrlDxe=#49、UsbfnDwc3Dxe=#50、XhciPciEmulation=#51、
++    XhciDxe=#52、UsbBusDxe=#53 … UsbConfigDxe=#57。EDK2 的 DXE 派发器
++    （MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c）对 APRIORI 文件列出的驱动
++    **绕过 DEPEX 评估**、无条件放进 mScheduledQueue（`Dependent=FALSE; Scheduled=TRUE`）
++    —— 所以 0003（删 XhciPciEmulation 的 DXE_DEPEX）是无效实验，diag5 读数与 diag4 相同。
++    真正可疑的是 UsbConfigDxe（第 57 个被 start）：它启动时不在 APRIORI 里的
++    AcpiTableDxe（安装 gEfiAcpiSdtProtocolGuid）还没被派发 → 它的 DriverEntry
++    （没有 DriverBinding，entry 里直接做 UsbConfigInit）失败 → Qualcomm USB Config
++    Protocol 没被安装 → XhciPciEmulation 的 Supported() 永远匹配不上 → 不产生 PciIo
++    → XhciDxe / Usb2Hc / 键盘全挂。这 5 个数就是这条链路的逐环读数
++    （配套的改序实验是 patches/0004：把 UsbConfigDxe 移出 APRIORI 列表）。
++    查询失败仍打 `?`（与 `0` 不是一回事：`?` = LocateHandleBuffer 自己失败）。
 +
 +  **为什么是 EFI 定时事件，不是 gBS->Stall 忙等（diag3 真机实测逼出来的）**
 +  -------------------------------------------------------------------------
@@ -121,6 +152,28 @@ index 0000000..b6cc7d8
 +#include <Protocol/DriverBinding.h>     // gEfiDriverBindingProtocolGuid（DB= 装了几个 DriverBinding）
 +#include <Protocol/PciIo.h>             // gEfiPciIoProtocolGuid（数量 = PCI 枚举是否发生）
 +#include <Protocol/Usb2HostController.h> // gEfiUsb2HcProtocolGuid（数量 = 主机控制器有没有被产出）
++
++///
++/// 探针用协议 GUID（直接写字面量：不为一组诊断常量改 INF 的 [Packages]/[Protocols]）
++/// UC  = Qualcomm USB Config Protocol（e722b03f-…）：UsbConfigDxe 安装，XhciPciEmulation 的 Supported() 靠它匹配
++///
++STATIC CONST EFI_GUID  gOp8pUsbConfigProtocolGuid = { 0xe722b03f, 0xb250, 0x42ce, { 0x8e, 0xbd, 0x5b, 0xd5, 0x18, 0x12, 0xd0, 0x37 } };
++///
++/// SDT = gEfiAcpiSdtProtocolGuid（eb97088e-…）：AcpiTableDxe 安装，UsbConfigDxe depex 依赖之一
++///
++STATIC CONST EFI_GUID  gOp8pAcpiSdtProtocolGuid = { 0xeb97088e, 0xcfdf, 0x49c6, { 0xbe, 0x4b, 0xd9, 0x06, 0xa5, 0xb2, 0x0e, 0x86 } };
++///
++/// PI  = gEfiPlatformInfoProtocolGuid（157a5c45-…）
++///
++STATIC CONST EFI_GUID  gOp8pPlatformInfoProtocolGuid = { 0x157a5c45, 0x21b2, 0x43c5, { 0xba, 0x7c, 0x82, 0x2f, 0xee, 0x5f, 0xe5, 0x99 } };
++///
++/// CI  = gEfiChipInfoProtocolGuid（b0760469-…）
++///
++STATIC CONST EFI_GUID  gOp8pChipInfoProtocolGuid = { 0xb0760469, 0x970c, 0x487a, { 0xa4, 0xb5, 0x28, 0xdb, 0x7b, 0x45, 0xce, 0xf1 } };
++///
++/// SM  = gQcomSMEMProtocolGuid（f4e5c7d0-…）
++///
++STATIC CONST EFI_GUID  gOp8pSmemProtocolGuid = { 0xf4e5c7d0, 0xd239, 0x47cb, { 0xaa, 0xcd, 0x7f, 0x66, 0xef, 0x76, 0x32, 0x38 } };
 +
 +///
 +/// 最多打印多少条模块（屏幕行数有限）
@@ -442,18 +495,64 @@ index 0000000..b6cc7d8
 +}
 +
 +/**
-+  打印一轮定时探针的结果：`[OP8P:TPOLL] #1 USB=0 PCI=0 DB=20`（轮次从 1 起）。
++  以 `Label + 计数`（或 `Label + "?"`）的形式追加一个句柄数探针字段。
++
++  `?` 与 `0` 不是一回事：`?` = 这次 LocateHandleBuffer 自己失败，0 = 查询成功但没有句柄。
++
++  @param[in]     Label     字段标签（形如 " UC="，含前导空格与结尾 '='）。
++  @param[in]     Count     句柄数（Ok 为 FALSE 时忽略）。
++  @param[in]     Ok        该轮查询是否成功。
++  @param[out]    Out       目标缓冲。
++  @param[in]     Capacity  Out 的容量（字节，含结尾 NUL 位）。
++  @param[in,out] Offset    当前写入位置。
++  @return 新的写入位置。
++**/
++STATIC UINTN
++Op8pDiagAppendCountField (
++  IN CONST CHAR8  *Label,
++  IN UINTN        Count,
++  IN BOOLEAN      Ok,
++  OUT CHAR8       *Out,
++  IN UINTN        Capacity,
++  IN UINTN        Offset
++  )
++{
++  Offset = Op8pDiagAppendText (Label, Out, Capacity, Offset);
++  if (Ok != FALSE) {
++    Offset = Op8pDiagAppendUintDec (Count, Out, Capacity, Offset);
++  } else {
++    Offset = Op8pDiagAppendText ("?", Out, Capacity, Offset);
++  }
++  return Offset;
++}
++
++/**
++  打印一轮定时探针的结果：
++  `[OP8P:TPOLL] #1 USB=0 PCI=0 DB=20 UC=0 SDT=0 PI=0 CI=0 SM=0`（轮次从 1 起）。
 +
 +  失败的那一项打成 `?`（图例行已说明 `? = locate failed (NOT zero)`）——
 +  **"? 与 0 不是一回事**：`?` = 这次 LocateHandleBuffer 自己失败，0 = 查询成功但没有句柄。
 +
-+  @param[in] Round     轮次（0 起）。
++  UC / SDT / PI / CI / SM 是 diag6 追加的 5 个协议句柄数探针（含义见文件头）：
++  用来验证「UsbConfigDxe 在 APRIORI 队列里抢跑、AcpiTableDxe 还没派发」这条假设链。
++
++  @param[in] Round     轮次（1 起）。
 +  @param[in] UsbCount  Usb2Hc 句柄数。
 +  @param[in] UsbOk     该轮查询是否成功。
 +  @param[in] PciCount  PciIo 句柄数。
 +  @param[in] PciOk     该轮查询是否成功。
 +  @param[in] DbCount   DriverBinding 句柄数。
 +  @param[in] DbOk      该轮查询是否成功。
++  @param[in] UcCount   Qualcomm USB Config Protocol 句柄数。
++  @param[in] UcOk      该轮查询是否成功。
++  @param[in] SdtCount  gEfiAcpiSdtProtocolGuid 句柄数。
++  @param[in] SdtOk     该轮查询是否成功。
++  @param[in] PiCount   gEfiPlatformInfoProtocolGuid 句柄数。
++  @param[in] PiOk      该轮查询是否成功。
++  @param[in] CiCount   gEfiChipInfoProtocolGuid 句柄数。
++  @param[in] CiOk      该轮查询是否成功。
++  @param[in] SmCount   gQcomSMEMProtocolGuid 句柄数。
++  @param[in] SmOk      该轮查询是否成功。
 +**/
 +STATIC VOID
 +Op8pDiagPrintPollRound (
@@ -463,7 +562,17 @@ index 0000000..b6cc7d8
 +  IN UINTN    PciCount,
 +  IN BOOLEAN  PciOk,
 +  IN UINTN    DbCount,
-+  IN BOOLEAN  DbOk
++  IN BOOLEAN  DbOk,
++  IN UINTN    UcCount,
++  IN BOOLEAN  UcOk,
++  IN UINTN    SdtCount,
++  IN BOOLEAN  SdtOk,
++  IN UINTN    PiCount,
++  IN BOOLEAN  PiOk,
++  IN UINTN    CiCount,
++  IN BOOLEAN  CiOk,
++  IN UINTN    SmCount,
++  IN BOOLEAN  SmOk
 +  )
 +{
 +  CHAR8  Line[OP8P_DIAG_LINE_SIZE];
@@ -473,26 +582,14 @@ index 0000000..b6cc7d8
 +  Out = Op8pDiagAppendText ("[OP8P:TPOLL] #", Line, sizeof (Line), Out);
 +  Out = Op8pDiagAppendUintDec (Round, Line, sizeof (Line), Out);
 +
-+  Out = Op8pDiagAppendText (" USB=", Line, sizeof (Line), Out);
-+  if (UsbOk != FALSE) {
-+    Out = Op8pDiagAppendUintDec (UsbCount, Line, sizeof (Line), Out);
-+  } else {
-+    Out = Op8pDiagAppendText ("?", Line, sizeof (Line), Out);
-+  }
-+
-+  Out = Op8pDiagAppendText (" PCI=", Line, sizeof (Line), Out);
-+  if (PciOk != FALSE) {
-+    Out = Op8pDiagAppendUintDec (PciCount, Line, sizeof (Line), Out);
-+  } else {
-+    Out = Op8pDiagAppendText ("?", Line, sizeof (Line), Out);
-+  }
-+
-+  Out = Op8pDiagAppendText (" DB=", Line, sizeof (Line), Out);
-+  if (DbOk != FALSE) {
-+    Out = Op8pDiagAppendUintDec (DbCount, Line, sizeof (Line), Out);
-+  } else {
-+    Out = Op8pDiagAppendText ("?", Line, sizeof (Line), Out);
-+  }
++  Out = Op8pDiagAppendCountField (" USB=", UsbCount, UsbOk, Line, sizeof (Line), Out);
++  Out = Op8pDiagAppendCountField (" PCI=", PciCount, PciOk, Line, sizeof (Line), Out);
++  Out = Op8pDiagAppendCountField (" DB=", DbCount, DbOk, Line, sizeof (Line), Out);
++  Out = Op8pDiagAppendCountField (" UC=", UcCount, UcOk, Line, sizeof (Line), Out);
++  Out = Op8pDiagAppendCountField (" SDT=", SdtCount, SdtOk, Line, sizeof (Line), Out);
++  Out = Op8pDiagAppendCountField (" PI=", PiCount, PiOk, Line, sizeof (Line), Out);
++  Out = Op8pDiagAppendCountField (" CI=", CiCount, CiOk, Line, sizeof (Line), Out);
++  Out = Op8pDiagAppendCountField (" SM=", SmCount, SmOk, Line, sizeof (Line), Out);
 +
 +  Out       = Op8pDiagAppendText ("\n", Line, sizeof (Line), Out);
 +  Line[Out] = '\0';
@@ -518,6 +615,10 @@ index 0000000..b6cc7d8
 +  注意：定时器回调里只做只读查询 + 写屏（`LocateHandleBuffer` / `OutputString` 都在
 +  TPL_CALLBACK 允许范围内），不改任何配置，也不分配需要释放的长期资源。
 +
++  diag6 起每轮额外查 5 个协议句柄数（UC / SDT / PI / CI / SM），与 USB/PCI/DB 打在同一行，
++  用来验证「UsbConfigDxe 在 APRIORI 队列里抢先启动、AcpiTableDxe 还没派发」这条假设链
++  （GUID 常量与含义见文件头；APRIORI 绕过 depex 的背景也写在那里）。
++
 +  @param[in] Event   触发的事件（就是 gOp8pPollTimer）。
 +  @param[in] Context 未使用（创建时传 NULL）。
 +**/
@@ -530,9 +631,19 @@ index 0000000..b6cc7d8
 +  UINTN    UsbCount;
 +  UINTN    PciCount;
 +  UINTN    DbCount;
++  UINTN    UcCount;
++  UINTN    SdtCount;
++  UINTN    PiCount;
++  UINTN    CiCount;
++  UINTN    SmCount;
 +  BOOLEAN  UsbOk;
 +  BOOLEAN  PciOk;
 +  BOOLEAN  DbOk;
++  BOOLEAN  UcOk;
++  BOOLEAN  SdtOk;
++  BOOLEAN  PiOk;
++  BOOLEAN  CiOk;
++  BOOLEAN  SmOk;
 +
 +  (VOID)Context;
 +
@@ -540,11 +651,32 @@ index 0000000..b6cc7d8
 +  UsbOk    = FALSE;
 +  PciOk    = FALSE;
 +  DbOk     = FALSE;
++  UcOk     = FALSE;
++  SdtOk    = FALSE;
++  PiOk     = FALSE;
++  CiOk     = FALSE;
++  SmOk     = FALSE;
 +  UsbCount = Op8pDiagCountHandlesQuiet (&gEfiUsb2HcProtocolGuid, &UsbOk);
 +  PciCount = Op8pDiagCountHandlesQuiet (&gEfiPciIoProtocolGuid, &PciOk);
 +  DbCount  = Op8pDiagCountHandlesQuiet (&gEfiDriverBindingProtocolGuid, &DbOk);
++  // 5 个协议探针：UsbConfig 是否装出来了（UC）、四个 depex 依赖是否就位（SDT/PI/CI/SM）
++  UcCount  = Op8pDiagCountHandlesQuiet (&gOp8pUsbConfigProtocolGuid, &UcOk);
++  SdtCount = Op8pDiagCountHandlesQuiet (&gOp8pAcpiSdtProtocolGuid, &SdtOk);
++  PiCount  = Op8pDiagCountHandlesQuiet (&gOp8pPlatformInfoProtocolGuid, &PiOk);
++  CiCount  = Op8pDiagCountHandlesQuiet (&gOp8pChipInfoProtocolGuid, &CiOk);
++  SmCount  = Op8pDiagCountHandlesQuiet (&gOp8pSmemProtocolGuid, &SmOk);
 +
-+  Op8pDiagPrintPollRound (gOp8pPollCount, UsbCount, UsbOk, PciCount, PciOk, DbCount, DbOk);
++  Op8pDiagPrintPollRound (
++    gOp8pPollCount,
++    UsbCount, UsbOk,
++    PciCount, PciOk,
++    DbCount, DbOk,
++    UcCount, UcOk,
++    SdtCount, SdtOk,
++    PiCount, PiOk,
++    CiCount, CiOk,
++    SmCount, SmOk
++    );
 +
 +  if (gOp8pPollCount >= OP8P_POLL_ROUNDS) {
 +    Op8pDiagWriteAscii ("[OP8P:TPOLL] done (15 rounds)\n");
