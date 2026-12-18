@@ -1,0 +1,60 @@
+# =============================================================================
+# patches/0003-strip-xhci-depex.patch
+#
+# **实验性，只进 diag 变体**（p1 / L1 不含本补丁，保持「只 0001 即不崩」的基线）。
+#
+# 目的：`XhciPciEmulation` 的 DEPEX 含 `gEfiBdsArchProtocolGuid`（由 BdsDxe 安装），
+#   所以它最早只能在 BdsDxe 之后才被派发；而 diag4 的 TPOLL 读数（30 秒 / 15 轮恒为
+#   `USB=? PCI=? DB=20`）说明那之后 DXE 根本没再派发。反证实验：把它的 DXE_DEPEX
+#   段从 FDF 条目里去掉 ⇒ 无 depex = 无条件，走正常 DXE 派发 ⇒ 看它会不会被加载、
+#   `PciIo` 会不会出现（若出现，就把矛盾从「depex 不满足」移到「BDS 之后调度不推进」）。
+#
+# meta
+#   upstream_url    : https://github.com/mant0u2003/edk2-msm
+#   upstream_commit : b06af08790daff0cd76ccadc46946511127ece81
+#   generated_by    : ci/gen_patches.py（精确锚点插入/整行删除 → git diff；
+#                     校验：python ci/gen_patches.py --check）
+#   依赖            : 与 0001/0002 **无依赖**（可单独应用/单独回滚）
+#
+# 适用文件（修改 2 个，无新增文件）
+#   ~ Platform/Qualcomm/sm8250/dxe.fdf.inc       （XhciPciEmulation 条目，删 1 行）
+#   ~ Platform/Qualcomm/sm8250/Apriori.fdf.inc   （同一条目，删 1 行）
+#   两处删除的是同一句：
+#     SECTION DXE_DEPEX = Platform/EFI_Binaries/Drivers/sm8250/XhciPciEmulation/
+#                         XhciPciEmulation.depex
+#   **只删 DXE_DEPEX 这一行**；同一 FILE DRIVER 块里的 PE32 与 UI 两行必须留着
+#   （删了就没有驱动镜像/没有名字）。
+#
+# 失效时怎么排查
+#   1) 「待删除行命中 0 次」→ 上游已经把这条 depex 删了/改名了：本补丁不再需要，
+#      查 .upstream/edk2-msm 里 grep XhciPciEmulation 的 FDF 条目确认后删掉本补丁
+#   2) 「命中 >1 次」→ 同一句出现在多个 FILE DRIVER 块里（例如又有别的 Xhci 变体）：
+#      **不许**用 replace 一把梭，必须按 FILE DRIVER GUID 定位那一个块
+#   3) 构建期报 XhciPciEmulation 相关 depex/派发错误 → 说明它真的依赖 BdsArch，
+#      本实验只用于 diag 变体，别带进常规 profile
+# =============================================================================
+
+diff --git a/Platform/Qualcomm/sm8250/Apriori.fdf.inc b/Platform/Qualcomm/sm8250/Apriori.fdf.inc
+index c15c437..1c3f976 100755
+--- a/Platform/Qualcomm/sm8250/Apriori.fdf.inc
++++ b/Platform/Qualcomm/sm8250/Apriori.fdf.inc
+@@ -194,7 +194,6 @@ APRIORI DXE {
+   }
+ 
+   FILE DRIVER = beb12bee-f6e1-11e1-9fb8-6c626de4aeb1 {
+-    SECTION DXE_DEPEX = Platform/EFI_Binaries/Drivers/sm8250/XhciPciEmulation/XhciPciEmulation.depex
+     SECTION PE32 = Platform/EFI_Binaries/Drivers/sm8250/XhciPciEmulation/XhciPciEmulation.efi
+     SECTION UI = "XhciPciEmulation"
+   }
+diff --git a/Platform/Qualcomm/sm8250/dxe.fdf.inc b/Platform/Qualcomm/sm8250/dxe.fdf.inc
+index 6a7f4dc..b981a9d 100644
+--- a/Platform/Qualcomm/sm8250/dxe.fdf.inc
++++ b/Platform/Qualcomm/sm8250/dxe.fdf.inc
+@@ -161,7 +161,6 @@
+   }
+ 
+   FILE DRIVER = beb12bee-f6e1-11e1-9fb8-6c626de4aeb1 {
+-    SECTION DXE_DEPEX = Platform/EFI_Binaries/Drivers/sm8250/XhciPciEmulation/XhciPciEmulation.depex
+     SECTION PE32 = Platform/EFI_Binaries/Drivers/sm8250/XhciPciEmulation/XhciPciEmulation.efi
+     SECTION UI = "XhciPciEmulation"
+   }
