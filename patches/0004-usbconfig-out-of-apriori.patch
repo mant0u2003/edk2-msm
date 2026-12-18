@@ -1,0 +1,66 @@
+# =============================================================================
+# patches/0004-usbconfig-out-of-apriori.patch
+#
+# **实验性，只进 diag 变体**（p1 / L1 不含本补丁）。
+#
+# 目的：把 UsbConfigDxe 移出 APRIORI 列表，让它的 DXE_DEPEX 被正常评估。
+#   背景（diag5 真机读数 + 固件解包确认）：FVMAIN 的 APRIORI 文件
+#   （gAprioriGuid=fc510ee7-ffdc-11d4-bd41-0080c73c8881）含 63 个 GUID，
+#   UsbConfigDxe 在第 57 位。EDK2 的 DxeCore 派发器（Dispatcher.c）对 APRIORI
+#   列出的驱动**无条件**放进 mScheduledQueue（Dependent=FALSE; Scheduled=TRUE），
+#   **绕过 DEPEX 评估** —— 所以 0003（删 XhciPciEmulation 的 DXE_DEPEX）在真机
+#   上无效（diag5 的 TPOLL 15 轮恒为 `USB=? PCI=? DB=20`，与 diag4 一致）。
+#   真正可疑的是：UsbConfigDxe 在 APRIORI 队列里被 start 时，不在 APRIORI 里的
+#   AcpiTableDxe（提供 gEfiAcpiSdtProtocolGuid，UsbConfigDxe depex 四个依赖之一）
+#   还没被派发 → UsbConfigDxe 的 DriverEntry（无 DriverBinding，entry 里直接做
+#   UsbConfigInit）失败 → Qualcomm USB Config Protocol（e722b03f-…）没安装 →
+#   XhciPciEmulation 的 Supported() 打不开它 → 不产生 PciIo → XhciDxe / Usb2Hc /
+#   键盘全挂。删掉 APRIORI 里的 UsbConfigDxe 块后：文件仍由
+#   Platform/Qualcomm/sm8250/dxe.fdf.inc:134-138 的 FILE DRIVER 块提供（留在 FV 里），
+#   但不再进 APRIORI 列表 ⇒ 它的 DEPEX（ChipInfo ∧ SMEM ∧ PlatformInfo ∧ AcpiSdt）
+#   被正常评估；APRIORI 队列排空后 AcpiTableDxe 被派发，之后它才被调度 ——
+#   此时四个依赖协议都在。
+#
+# meta
+#   upstream_url    : https://github.com/mant0u2003/edk2-msm
+#   upstream_commit : b06af08790daff0cd76ccadc46946511127ece81
+#   generated_by    : ci/gen_patches.py（整块 replace 为空 → git diff；
+#                     校验：python ci/gen_patches.py --check）
+#   依赖            : 与 0001/0002/0003 **无依赖**（可单独应用/单独回滚）
+#
+# 适用文件（修改 1 个，无新增文件）
+#   ~ Platform/Qualcomm/sm8250/Apriori.fdf.inc
+#       删掉 UsbConfigDxe 的 FILE DRIVER 块（5 行，纯删除，无新增行）：
+#         FILE DRIVER = cd823a4d-7dec-4531-ae5d-4134fa4127b8 {
+#           SECTION DXE_DEPEX = .../UsbConfigDxe/UsbConfigDxe.depex
+#           SECTION PE32 = .../UsbConfigDxe/UsbConfigDxe.efi
+#           SECTION UI = "UsbConfigDxe"
+#         }
+#   dxe.fdf.inc 里的同名块**不动**（FV 里必须有镜像；动的只是 APRIORI 顺序）。
+#
+# 失效时怎么排查
+#   1) 「锚点在 Platform/Qualcomm/sm8250/Apriori.fdf.inc 里命中 0 次」→ 上游已经把
+#      该块移出 APRIORI / 改了 GUID 或路径：查 Apriori.fdf.inc 里 grep UsbConfigDxe
+#      确认后删掉本补丁
+#   2) 「命中 >1 次」→ 同一块在 Apriori.fdf.inc 里出现多份：先人工确认要删哪一份
+#   3) 构建后 UsbConfigDxe 根本没被派发（TPOLL 的 UC= 恒 0 且模块表里没有它）→
+#      检查它的 DXE_DEPEX 是否真的四个依赖都满足（ChipInfo/SMEM/PlatformInfo/AcpiSdt）
+#   4) 本实验只用于 diag 变体，别带进常规 profile
+# =============================================================================
+
+diff --git a/Platform/Qualcomm/sm8250/Apriori.fdf.inc b/Platform/Qualcomm/sm8250/Apriori.fdf.inc
+index c15c437..c325936 100755
+--- a/Platform/Qualcomm/sm8250/Apriori.fdf.inc
++++ b/Platform/Qualcomm/sm8250/Apriori.fdf.inc
+@@ -209,11 +209,6 @@ APRIORI DXE {
+   INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+   INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+ 
+-  FILE DRIVER = cd823a4d-7dec-4531-ae5d-4134fa4127b8 {
+-    SECTION DXE_DEPEX = Platform/EFI_Binaries/Drivers/sm8250/UsbConfigDxe/UsbConfigDxe.depex
+-    SECTION PE32 = Platform/EFI_Binaries/Drivers/sm8250/UsbConfigDxe/UsbConfigDxe.efi
+-    SECTION UI = "UsbConfigDxe"
+-  }
+ 
+   FILE DRIVER = 5bd181db-0487-4f1a-ae73-820e165611b3 {
+     SECTION DXE_DEPEX = Platform/EFI_Binaries/Drivers/sm8250/ButtonsDxe/ButtonsDxe.depex
