@@ -66,7 +66,7 @@
 
 diff --git a/Platform/Oneplus/sm8250/Include/Op8pDiag.h b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
 new file mode 100644
-index 0000000..510d642
+index 0000000..e74533b
 --- /dev/null
 +++ b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
 @@ -0,0 +1,1039 @@
@@ -807,7 +807,7 @@ index 0000000..510d642
 +
 +    if ((TryConfig != FALSE) && (F88 <= 3) && (F8C == 1)) {
 +      // Start() 第②步：调用实例上的 host 配置回调（Ifc+0x10），w1=1（host），w2=f88
-+      Fp = *(volatile VOID **)((UINT8 *)Ifc + 0x10);
++      Fp = *(VOID **)((UINT8 *)Ifc + 0x10);
 +      if (Fp != NULL) {
 +        Status = ((OP8P_USB_CONFIG_CFG)Fp)(Ifc, 1, F88);
 +        Out    = Op8pDiagAppendText ("[OP8P:UCCFG] st=0x", Line, sizeof (Line), 0);
