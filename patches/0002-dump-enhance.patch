@@ -17,6 +17,17 @@
 #   （USB=? PCI=? DB=20）一个都没动 —— 忙等挡住 DXE 派发；而 XhciPciEmulation 的
 #   DEPEX 含 gEfiBdsArchProtocolGuid，要 BdsDxe 之后才派。定时事件非阻塞：
 #   AfterConsole 立刻返回，探针跨过菜单、跨到 Shell 前，看时间轴上派发有没有推进。
+# 2026-12 diag7 追加（diag6 真机实测 UC=1 但 PCI=? USB=? ⇒ 卡在 XhciPciEmulation）：
+#   [OP8P:DBX] xhci=<0|1> db=<n|?>           TPOLL 第 3/10/15 轮：DriverBinding 表里
+#                                            有没有 XhciPciEmulation（按 FvFile GUID 认）
+#   [OP8P:UC] #<i> f88=<dec> f8c=<dec>        USB Config 实例的 Supported() 判据字段
+#                                            （f88<=3 且 f8c==1 才可能过；只看前 2 个句柄）
+#   [OP8P:UC] none / #<i> openfail           没有 UC 句柄 / 协议打不开
+#   [OP8P:UCCFG] st=0x<16hex>                AfterConsole 试调 Ifc+0x10(Ifc,1,f88)
+#                                            （Start() 第②步 host 配置）后的 Status
+#   [OP8P:UCC] st=0x<16hex> pci=<n|?>        ConnectController 后的 PciIo 句柄数
+#   PlatformBm.c：AfterConsole 的 EfiBootManagerConnectAll() 之后插入
+#   `Op8pDiagProbeUsbConfig (TRUE);`（TPL_APPLICATION 才允许真调配置）
 #
 # meta
 #   upstream_url    : https://github.com/mant0u2003/edk2-msm
@@ -55,10 +66,10 @@
 
 diff --git a/Platform/Oneplus/sm8250/Include/Op8pDiag.h b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
 new file mode 100644
-index 0000000..af98f2b
+index 0000000..510d642
 --- /dev/null
 +++ b/Platform/Oneplus/sm8250/Include/Op8pDiag.h
-@@ -0,0 +1,715 @@
+@@ -0,0 +1,1039 @@
 +/** @file
 +  OP8P 模块表 dump（一加 8 Pro bring-up 诊断，patches/0002-dump-enhance.patch）。
 +
@@ -111,6 +122,36 @@ index 0000000..af98f2b
 +    → XhciDxe / Usb2Hc / 键盘全挂。这 5 个数就是这条链路的逐环读数
 +    （配套的改序实验是 patches/0004：把 UsbConfigDxe 移出 APRIORI 列表）。
 +    查询失败仍打 `?`（与 `0` 不是一回事：`?` = LocateHandleBuffer 自己失败）。
++
++  2026-12 diag6 真机实测 + diag7（USB Config 字段 / XhciPciEmulation 绑定探针）
++  ----------------------------------------------------------------------------
++  已由真机读数确认（diag6 = 0001+0002+0003+0004）：
++    [OP8P:TPOLL] #3..#13 USB=? PCI=? DB=20 UC=1 SDT=1 PI=1 CI=1 SM=1
++  两件事同时成立：
++    1) 0004（把 UsbConfigDxe 移出 APRIORI 列表）**起效了**：UC=1 ⇒ UsbConfigDxe
++       已经跑完并安装了 Qualcomm USB Config Protocol（e722b03f-…）；
++    2) 但 PCI=? / USB=? 仍没有句柄 ⇒ **卡在 XhciPciEmulation**：它的
++       DriverBinding->Start 没有产出 PciIo（PciIo 协议句柄不存在）。
++  diag7 就回答三个问题：「Supported 为什么没过 / Start 卡在哪一步 /
++  XhciPciEmulation 的 DriverBinding 到底装没装」：
++    - Supported() 的判据（反汇编 woa_ci\bins\XhciPciEmulation.efi）：打不开 UC 协议
++      （BY_DRIVER）则 EFI_UNSUPPORTED；打开后读 Ifc+0x88(UINT32) 与 Ifc+0x8c(UINT32)，
++      **只有 [Ifc+0x88] <= 3 且 [Ifc+0x8c] == 1 才返回成功**。所以先只读探这两个字段：
++      `[OP8P:UC] #<i> f88=<dec> f8c=<dec>`（每轮最多探前 2 个 UC 句柄）。
++      打不开实例则 `[OP8P:UC] #<i> openfail`；没有 UC 句柄则 `[OP8P:UC] none`。
++    - Start() 的顺序：① OpenProtocol(Controller,&UC,BY_DRIVER)；② 调用
++      (*(VOID**)(Ifc+0x10))(Ifc, 1, [Ifc+0x88])（w1=1=host，失败字符串
++      "Unable to configure USB in host mode"）；③ 取 core type / core base；④ 安装
++      PciIo。探针只在 AfterConsole（TPL_APPLICATION，ConnectAll 之后）**尝试一次**
++      第②步并打 `[OP8P:UCCFG] st=0x<16hex>`（EFI_STATUS 按 16 位十六进制打全高 32 位）；
++      随后对该句柄 `ConnectController(Handle, NULL, NULL, TRUE)` 再数一次 PciIo：
++      `[OP8P:UCC] st=0x<16hex> pci=<n|?>`（`pci` 的 `?` 语义同 TPOLL：查询本身失败）。
++    - DriverBinding 是否已装：定时探针第 3/10/15 轮打 `[OP8P:DBX] xhci=<0|1> db=<n|?>`
++      （xhci=1 = 在 DriverBinding 句柄里找到了 LoadedImage->FilePath 的 device path 中
++      FvFile 节点 GUID 为 `beb12bee-f6e1-11e1-9fb8-6c626de4aeb1` 的那一个；
++      db = 本轮 DB= 数）。xhci=0 而模块表里有该模块 ⇒ 加载了但 DriverBinding 没注册。
++    - 这三个探针里的 UC 实例字段偏移（+0x10/+0x88/+0x8c）是**反汇编结构布局**，
++      不是 EDK2 公开协议定义；只作诊断判据，不改变配置（定时回调里 TryConfig=FALSE）。
 +
 +  **为什么是 EFI 定时事件，不是 gBS->Stall 忙等（diag3 真机实测逼出来的）**
 +  -------------------------------------------------------------------------
@@ -176,6 +217,17 @@ index 0000000..af98f2b
 +/// SM  = gQcomSMEMProtocolGuid（f4e5c7d0-…）
 +///
 +STATIC EFI_GUID  gOp8pSmemProtocolGuid = { 0xf4e5c7d0, 0xd239, 0x47cb, { 0xaa, 0xcd, 0x7f, 0x66, 0xef, 0x76, 0x32, 0x38 } };
++
++///
++/// XhciPciEmulation 的 FV 文件 GUID：beb12bee-f6e1-11e1-9fb8-6c626de4aeb1（内存字节序）
++/// diag7：在 DriverBinding 句柄的 LoadedImage->FilePath（device path）里找 Media/FvFile
++/// 节点（Type=0x04, SubType=0x06, Len>=20，GUID 位于节点 +4..+19）与它逐字节比较，
++/// 以此判断 XhciPciEmulation 的 DriverBinding 协议到底有没有装出来。
++///
++STATIC CONST UINT8  gOp8pXhciFileGuid[16] = {
++  0xee, 0x2b, 0xb1, 0xbe, 0xe1, 0xf6, 0xe1, 0x11,
++  0x9f, 0xb8, 0x6c, 0x62, 0x6d, 0xe4, 0xae, 0xb1
++};
 +
 +///
 +/// 最多打印多少条模块（屏幕行数有限）
@@ -529,6 +581,268 @@ index 0000000..af98f2b
 +}
 +
 +/**
++  检查 DriverBinding 协议表里有没有 XhciPciEmulation 的 DriverBinding。
++
++  做法：`LocateHandleBuffer(ByProtocol, &gEfiDriverBindingProtocolGuid)` →
++  逐个 `OpenProtocol(handle, DriverBinding, GET_PROTOCOL)` → `Db->ImageHandle` 的
++  `EFI_LOADED_IMAGE_PROTOCOL` → 沿 `FilePath` 的 device path 走，找 Media/FvFile 节点
++  （Type=0x04, SubType=0x06, Len>=20），节点 +4..+19 的 16 字节 GUID 与
++  `gOp8pXhciFileGuid` 逐字节比较。
++
++  diag7：diag6 真机读数 `UC=1` 但 `PCI=? USB=?` ⇒ USB Config 协议已装、卡在
++  XhciPciEmulation 没产出 PciIo；本函数回答「它的 DriverBinding 到底装没装」
++  （TRUE = 已装，entry 跑成功了；FALSE = 没装/被卸，或查询本身失败）。
++
++  @return TRUE = 找到 XhciPciEmulation 的 DriverBinding；FALSE = 没找到或查询失败。
++**/
++STATIC BOOLEAN
++Op8pDiagXhciBindingPresent (
++  VOID
++  )
++{
++  EFI_STATUS                   Status;
++  EFI_HANDLE                   *Handles;
++  UINTN                        HandleCount;
++  UINTN                        Index;
++  BOOLEAN                      Found;
++  EFI_DRIVER_BINDING_PROTOCOL  *Db;
++  EFI_LOADED_IMAGE_PROTOCOL    *LoadedImage;
++  UINT8                        *Pos;
++  UINTN                        NodeIndex;
++  UINTN                        NodeLen;
++  UINT8                        NodeType;
++  UINT8                        NodeSubType;
++  UINTN                        ByteIndex;
++  BOOLEAN                      Same;
++
++  Found       = FALSE;
++  Handles     = NULL;
++  HandleCount = 0;
++
++  if ((gBS == NULL) || (gBS->LocateHandleBuffer == NULL) ||
++      (gBS->OpenProtocol == NULL) || (gBS->FreePool == NULL)) {
++    return FALSE;
++  }
++
++  Status = gBS->LocateHandleBuffer (
++                   ByProtocol,
++                   &gEfiDriverBindingProtocolGuid,
++                   NULL,
++                   &HandleCount,
++                   &Handles
++                   );
++  if (EFI_ERROR (Status) || (Handles == NULL)) {
++    return FALSE;
++  }
++
++  for (Index = 0; (Index < HandleCount) && (Found == FALSE); Index++) {
++    Db     = NULL;
++    Status = gBS->OpenProtocol (
++                     Handles[Index],
++                     &gEfiDriverBindingProtocolGuid,
++                     (VOID **)&Db,
++                     NULL,
++                     NULL,
++                     EFI_OPEN_PROTOCOL_GET_PROTOCOL
++                     );
++    if (EFI_ERROR (Status) || (Db == NULL) || (Db->ImageHandle == NULL)) {
++      continue;
++    }
++
++    LoadedImage = NULL;
++    Status      = gBS->OpenProtocol (
++                         Db->ImageHandle,
++                         &gEfiLoadedImageProtocolGuid,
++                         (VOID **)&LoadedImage,
++                         NULL,
++                         NULL,
++                         EFI_OPEN_PROTOCOL_GET_PROTOCOL
++                         );
++    if (EFI_ERROR (Status) || (LoadedImage == NULL) || (LoadedImage->FilePath == NULL)) {
++      continue;
++    }
++
++    Pos = (UINT8 *)LoadedImage->FilePath;
++    for (NodeIndex = 0; NodeIndex < 32; NodeIndex++) {
++      // EFI_DEVICE_PATH_PROTOCOL 节点头：Type(1) SubType(1) Length(2, 小端)
++      NodeType    = Pos[0];
++      NodeSubType = Pos[1];
++      NodeLen     = (UINTN)Pos[2] | ((UINTN)Pos[3] << 8);
++
++      // End of Device Path（Type=0x7f）：走到尾就停
++      if (NodeType == 0x7f) {
++        break;
++      }
++      // 长度字段损坏（< 4）就不能再往前走了，防止越界
++      if (NodeLen < 4) {
++        break;
++      }
++
++      if ((NodeType == 0x04) && (NodeSubType == 0x06) && (NodeLen >= 20)) {
++        // Media Device Path / FvFile：节点 +4 起 16 字节是 FV 文件 GUID
++        Same = TRUE;
++        for (ByteIndex = 0; ByteIndex < 16; ByteIndex++) {
++          if (Pos[4 + ByteIndex] != gOp8pXhciFileGuid[ByteIndex]) {
++            Same = FALSE;
++            break;
++          }
++        }
++        if (Same != FALSE) {
++          Found = TRUE;
++          break;
++        }
++      }
++
++      Pos += NodeLen;
++    }
++  }
++
++  if (Handles != NULL) {
++    gBS->FreePool (Handles);
++  }
++  return Found;
++}
++
++///
++/// Qualcomm USB Config Protocol 的「配置主机模式」函数签名（Ifc + 0x10 处的函数指针）。
++/// 来自 XhciPciEmulation.efi 反汇编的 Start() 第②步：
++///   (*(VOID **)(Ifc + 0x10))(Ifc, 1, *(UINT32 *)(Ifc + 0x88))
++/// 失败字符串 "Unable to configure USB in host mode"。
++///
++typedef EFI_STATUS (EFIAPI *OP8P_USB_CONFIG_CFG)(VOID *Ifc, UINT32 A, UINT32 B);
++
++/**
++  探测 Qualcomm USB Config Protocol 实例字段，可选地尝试 host 配置与重连。
++
++  diag6 真机读数：`UC=1`（协议已安装）但 `PCI=? USB=?`（XhciPciEmulation 没产出
++  PciIo）。反汇编 XhciPciEmulation.efi 得到两个判据：
++    - Supported()：`[Ifc+0x88] <= 3` 且 `[Ifc+0x8c] == 1` 才返回成功，否则 UNSUPPORTED；
++    - Start() 第②步：调用 `(*(VOID**)(Ifc+0x10))(Ifc, 1, [Ifc+0x88])`（w1=1=host）。
++
++  输出（最多探前 2 个 UC 句柄）：
++    [OP8P:UC] none                          没有 UC 句柄 / 查询失败
++    [OP8P:UC] #<i> openfail                 该句柄打不开 UC 协议
++    [OP8P:UC] #<i> f88=<dec> f8c=<dec>      Supported() 的两个判据字段
++    [OP8P:UCCFG] st=0x<16hex>               (TryConfig) 调 Ifc+0x10 的 Status
++    [OP8P:UCC] st=0x<16hex> pci=<n|?>       (TryConfig) ConnectController 后 PciIo 数
++
++  @param[in] TryConfig  TRUE = 真的调用 Ifc+0x10 做 host 配置并 ConnectController
++                        （只允许在 TPL_APPLICATION 的 AfterConsole 调）；
++                        FALSE = 只读探测（定时回调 TPL_CALLBACK 安全）。
++**/
++STATIC VOID
++Op8pDiagProbeUsbConfig (
++  IN BOOLEAN  TryConfig
++  )
++{
++  EFI_STATUS  Status;
++  EFI_HANDLE  *Handles;
++  UINTN       HandleCount;
++  UINTN       Index;
++  VOID        *Ifc;
++  UINT32      F88;
++  UINT32      F8C;
++  VOID        *Fp;
++  UINTN       PciCount;
++  BOOLEAN     PciOk;
++  CHAR8       Line[OP8P_DIAG_LINE_SIZE];
++  UINTN       Out;
++
++  Handles     = NULL;
++  HandleCount = 0;
++
++  if ((gBS == NULL) || (gBS->LocateHandleBuffer == NULL) ||
++      (gBS->OpenProtocol == NULL) || (gBS->FreePool == NULL)) {
++    Op8pDiagWriteAscii ("[OP8P:UC] none\n");
++    return;
++  }
++
++  Status = gBS->LocateHandleBuffer (
++                   ByProtocol,
++                   &gOp8pUsbConfigProtocolGuid,
++                   NULL,
++                   &HandleCount,
++                   &Handles
++                   );
++  if (EFI_ERROR (Status) || (Handles == NULL) || (HandleCount == 0)) {
++    if (Handles != NULL) {
++      gBS->FreePool (Handles);
++    }
++    Op8pDiagWriteAscii ("[OP8P:UC] none\n");
++    return;
++  }
++
++  for (Index = 0; (Index < HandleCount) && (Index < 2); Index++) {
++    Ifc    = NULL;
++    Status = gBS->OpenProtocol (
++                     Handles[Index],
++                     &gOp8pUsbConfigProtocolGuid,
++                     &Ifc,
++                     NULL,
++                     NULL,
++                     EFI_OPEN_PROTOCOL_GET_PROTOCOL
++                     );
++    if (EFI_ERROR (Status) || (Ifc == NULL)) {
++      Out       = Op8pDiagAppendText ("[OP8P:UC] #", Line, sizeof (Line), 0);
++      Out       = Op8pDiagAppendUintDec (Index, Line, sizeof (Line), Out);
++      Out       = Op8pDiagAppendText (" openfail\n", Line, sizeof (Line), Out);
++      Line[Out] = '\0';
++      Op8pDiagWriteAscii (Line);
++      continue;
++    }
++
++    // 结构布局来自反汇编（不是公开协议定义）：+0x88 / +0x8c 是 Supported() 的两个判据字段
++    F88 = *(volatile UINT32 *)((UINT8 *)Ifc + 0x88);
++    F8C = *(volatile UINT32 *)((UINT8 *)Ifc + 0x8c);
++
++    Out       = Op8pDiagAppendText ("[OP8P:UC] #", Line, sizeof (Line), 0);
++    Out       = Op8pDiagAppendUintDec (Index, Line, sizeof (Line), Out);
++    Out       = Op8pDiagAppendText (" f88=", Line, sizeof (Line), Out);
++    Out       = Op8pDiagAppendUintDec ((UINTN)F88, Line, sizeof (Line), Out);
++    Out       = Op8pDiagAppendText (" f8c=", Line, sizeof (Line), Out);
++    Out       = Op8pDiagAppendUintDec ((UINTN)F8C, Line, sizeof (Line), Out);
++    Out       = Op8pDiagAppendText ("\n", Line, sizeof (Line), Out);
++    Line[Out] = '\0';
++    Op8pDiagWriteAscii (Line);
++
++    if ((TryConfig != FALSE) && (F88 <= 3) && (F8C == 1)) {
++      // Start() 第②步：调用实例上的 host 配置回调（Ifc+0x10），w1=1（host），w2=f88
++      Fp = *(volatile VOID **)((UINT8 *)Ifc + 0x10);
++      if (Fp != NULL) {
++        Status = ((OP8P_USB_CONFIG_CFG)Fp)(Ifc, 1, F88);
++        Out    = Op8pDiagAppendText ("[OP8P:UCCFG] st=0x", Line, sizeof (Line), 0);
++        Out    = Op8pDiagAppendHex ((UINT64)Status, 16, Line, sizeof (Line), Out);
++        Out    = Op8pDiagAppendText ("\n", Line, sizeof (Line), Out);
++        Line[Out] = '\0';
++        Op8pDiagWriteAscii (Line);
++      }
++    }
++
++    if (TryConfig != FALSE) {
++      // 重连该句柄，让绑定它的驱动（XhciPciEmulation）重新评估 Supported()/Start()
++      Status = EFI_UNSUPPORTED;
++      if (gBS->ConnectController != NULL) {
++        Status = gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
++      }
++      PciOk    = FALSE;
++      PciCount = 0;
++      PciCount = Op8pDiagCountHandlesQuiet (&gEfiPciIoProtocolGuid, &PciOk);
++
++      Out       = Op8pDiagAppendText ("[OP8P:UCC] st=0x", Line, sizeof (Line), 0);
++      Out       = Op8pDiagAppendHex ((UINT64)Status, 16, Line, sizeof (Line), Out);
++      Out       = Op8pDiagAppendCountField (" pci=", PciCount, PciOk, Line, sizeof (Line), Out);
++      Out       = Op8pDiagAppendText ("\n", Line, sizeof (Line), Out);
++      Line[Out] = '\0';
++      Op8pDiagWriteAscii (Line);
++    }
++  }
++
++  if (Handles != NULL) {
++    gBS->FreePool (Handles);
++  }
++}
++
++/**
 +  打印一轮定时探针的结果：
 +  `[OP8P:TPOLL] #1 USB=0 PCI=0 DB=20 UC=0 SDT=0 PI=0 CI=0 SM=0`（轮次从 1 起）。
 +
@@ -621,6 +935,11 @@ index 0000000..af98f2b
 +  用来验证「UsbConfigDxe 在 APRIORI 队列里抢先启动、AcpiTableDxe 还没派发」这条假设链
 +  （GUID 常量与含义见文件头；APRIORI 绕过 depex 的背景也写在那里）。
 +
++  diag7 起第 3/10/15 轮额外打 `[OP8P:DBX] xhci=<0|1> db=<n|?>`（DriverBinding 表里有没有
++  XhciPciEmulation；按 LoadedImage->FilePath 的 FvFile 节点 GUID 认），随后调
++  `Op8pDiagProbeUsbConfig (FALSE)` 只读探 UC 实例的 f88/f8c 字段（Supported() 判据）。
++  这些查询都在 TPL_CALLBACK 允许范围内，不改任何配置、不改派发状态。
++
 +  @param[in] Event   触发的事件（就是 gOp8pPollTimer）。
 +  @param[in] Context 未使用（创建时传 NULL）。
 +**/
@@ -646,6 +965,9 @@ index 0000000..af98f2b
 +  BOOLEAN  PiOk;
 +  BOOLEAN  CiOk;
 +  BOOLEAN  SmOk;
++  BOOLEAN  XhciOk;
++  CHAR8    Line[OP8P_DIAG_LINE_SIZE];
++  UINTN    Out;
 +
 +  (VOID)Context;
 +
@@ -679,6 +1001,19 @@ index 0000000..af98f2b
 +    CiCount, CiOk,
 +    SmCount, SmOk
 +    );
++
++  // diag7：第 3/10/15 轮探「XhciPciEmulation 的 DriverBinding 装没装」+ UC 实例判据字段（只读）
++  if ((gOp8pPollCount == 3) || (gOp8pPollCount == 10) || (gOp8pPollCount == 15)) {
++    XhciOk = Op8pDiagXhciBindingPresent ();
++    Out    = Op8pDiagAppendText ("[OP8P:DBX] xhci=", Line, sizeof (Line), 0);
++    Out    = Op8pDiagAppendUintDec ((XhciOk != FALSE) ? 1 : 0, Line, sizeof (Line), Out);
++    Out    = Op8pDiagAppendCountField (" db=", DbCount, DbOk, Line, sizeof (Line), Out);
++    Out    = Op8pDiagAppendText ("\n", Line, sizeof (Line), Out);
++    Line[Out] = '\0';
++    Op8pDiagWriteAscii (Line);
++
++    Op8pDiagProbeUsbConfig (FALSE);
++  }
 +
 +  if (gOp8pPollCount >= OP8P_POLL_ROUNDS) {
 +    Op8pDiagWriteAscii ("[OP8P:TPOLL] done (15 rounds)\n");
@@ -775,7 +1110,7 @@ index 0000000..af98f2b
 +
 +#endif /* OP8P_DIAG_H_ */
 diff --git a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
-index 8f3cb32..65a70ad 100644
+index 8f3cb32..08cbb89 100644
 --- a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
 +++ b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
 @@ -29,6 +29,10 @@
@@ -802,7 +1137,16 @@ index 8f3cb32..65a70ad 100644
    FirmwareVerLength = StrLen(PcdGetPtr(PcdFirmwareVersionString));
  
    //
-@@ -741,4 +751,9 @@ VOID EFIAPI PlatformBootManagerWaitCallback(UINT16 TimeoutRemain)
+@@ -657,6 +667,8 @@ VOID EFIAPI PlatformBootManagerAfterConsole(VOID)
+   // Connect the rest of the devices.
+   //
+   EfiBootManagerConnectAll();
++  // OP8P diag7：ConnectAll 之后（TPL_APPLICATION）探 USB Config 协议字段、尝试 host 配置并重连。
++  Op8pDiagProbeUsbConfig (TRUE);
+ 
+   //
+   // On ARM, there is currently no reason to use the phased capsule
+@@ -741,4 +753,9 @@ VOID EFIAPI PlatformBootManagerWaitCallback(UINT16 TimeoutRemain)
  
    If this function returns, BDS attempts to enter an infinite loop.
  **/
